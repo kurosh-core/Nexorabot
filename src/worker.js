@@ -120,6 +120,8 @@ async function schema(db) {
       last_seen INTEGER NOT NULL
     )`,
 
+    `CREATE TABLE IF NOT EXISTS bot_activation (telegram_id INTEGER PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL)`,
+
     `CREATE TABLE IF NOT EXISTS bot_meta(
       k TEXT PRIMARY KEY,
       v TEXT NOT NULL
@@ -134,28 +136,22 @@ async function schema(db) {
     )`
   ];
 
-  for (const q of sql) {
-    await db.prepare(q).run();
-  }
+  for (const q of sql) await db.prepare(q).run();
+}
 
-  const p = await db
-    .prepare("SELECT COUNT(*) n FROM bot_plans")
-    .first();
+let ready;
+const ensureSchema = db => (ready ||= schema(db).catch(e => { ready = null; throw e; }));
 
-  if (!Number(p?.n || 0)) {
-    const plans = [
-      { n: "NEXORA یک‌ماهه", d: 30, p: 500000 },
-      { n: "NEXORA سه‌ماهه", d: 90, p: 1200000 }
-    ];
-
-    for (const x of plans) {
-      await db.prepare(
-        `INSERT INTO bot_plans
-        (name,duration_days,price_toman,created_at)
-        VALUES(?,?,?,?)`
-      ).bind(x.n, x.d, x.p, Date.now()).run();
-    }
-  }
+// The app needs the bot username to open the store.
+let named = false;
+async function saveBotName(env) {
+  if (named) return;
+  try {
+    const me = await tg(env, "getMe", {});
+    if (!me?.username) return;
+    await env.DB.prepare("INSERT INTO bot_meta(k,v) VALUES('bot_username',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(me.username).run();
+    named = true;
+  } catch (e) { console.error("NEXORA BOTNAME", e.message); }
 }
 
 async function issueCode(env, uid) {
@@ -165,6 +161,13 @@ async function issueCode(env, uid) {
   const rnd = crypto.getRandomValues(new Uint32Array(1))[0] % 900000;
   const code = String(100000 + rnd);
   const hash = await sha(code);
+
+  const last = await db.prepare(
+    "SELECT created_at FROM bot_link_codes WHERE telegram_id=? AND used_at IS NULL"
+  ).bind(uid).first();
+  if (last && now - last.created_at < 60000) {
+    return send(env, uid, "⏳ برای دریافت کد جدید یک دقیقه صبر کن.");
+  }
 
   await db.prepare(
     `DELETE FROM bot_link_codes
@@ -204,310 +207,209 @@ async function activeSub(db, uid, now) {
   ).bind(uid, now, now).first();
 }
 
-async function start(env, uid) {
-  await send(
-    env,
-    uid,
-    "به NEXORA خوش آمدی.\nConnect the Future.",
-    [
-      [{ text: "🛒 خرید اشتراک", callback_data: "plans" }],
-      [
-        { text: "🔗 اتصال برنامه", callback_data: "link" },
-        { text: "📦 اشتراک من", callback_data: "mysub" }
-      ],
-      [{ text: "🆘 پشتیبانی", callback_data: "support" }]
-    ]
-  );
+const fa = n => Number(n).toLocaleString("fa-IR");
+const day = t => new Date(t).toLocaleDateString("fa-IR", { timeZone: "Asia/Tehran" });
+const btn = (text, callback_data) => ({ text, callback_data });
+const HOME = [btn("🏠 خانه", "home")];
+const STATUS = { awaiting_payment: "⏳ منتظر پرداخت", review: "🔎 در حال بررسی", approved: "✅ تأیید شده", rejected: "❌ رد شده" };
+
+// Notification failures must never undo or repeat a saved operation.
+const safe = p => p.then(() => true, e => { console.error("NEXORA SEND FAILED", e.message); return false; });
+
+// Edit the menu message in place; send a new one if that is not possible.
+async function show(env, ctx, text, rows) {
+  if (ctx.mid) {
+    try {
+      return await tg(env, "editMessageText", { chat_id: ctx.uid, message_id: ctx.mid, text, reply_markup: kb(rows) });
+    } catch (e) {
+      if (/not modified/.test(e.message)) return;
+    }
+  }
+  return send(env, ctx.uid, text, rows);
 }
 
-async function handleMessage(env, m) {
-  const uid = m.from.id;
+async function home(env, ctx) {
   const now = Date.now();
-  const text = (m.text || "").trim();
+  const s = await activeSub(env.DB, ctx.uid, now);
+  const sub = s
+    ? `🟢 اشتراک: فعال\n💎 پلن: ${s.plan_name}\n📅 انقضا: ${day(s.expires_at)} (${fa(Math.ceil((s.expires_at - now) / 86400000))} روز)`
+    : "⚪️ اشتراک: ندارید";
+  return show(env, ctx,
+    `◼️ NEXORA TECHNOLOGIES\nConnect the Future.\n\nسلام ${ctx.name} 👋\n🆔 ${ctx.uid}\n\n${sub}`,
+    [
+      [btn("🛒 فروشگاه", "plans"), btn("💎 اشتراک من", "mysub")],
+      [btn("🔑 فعال‌سازی", "link"), btn("🧾 سفارش‌ها", "orders")],
+      [btn("📱 دستگاه‌های من", "devices"), btn("🎫 پشتیبانی", "support")]
+    ]);
+}
 
-  await env.DB.prepare(
-    `INSERT INTO bot_users
-    (telegram_id,username,first_name,created_at,last_seen)
-    VALUES(?,?,?,?,?)
-    ON CONFLICT(telegram_id) DO UPDATE SET
-    username=excluded.username,
-    first_name=excluded.first_name,
-    last_seen=excluded.last_seen`
-  ).bind(
-    uid,
-    m.from.username || "",
-    m.from.first_name || "",
-    now,
-    now
-  ).run();
+async function plans(env, ctx) {
+  const { results } = await env.DB.prepare("SELECT id,name,duration_days,price_toman FROM bot_plans WHERE active=1 ORDER BY price_toman").all();
+  return show(env, ctx, results.length ? "🛒 فروشگاه NEXORA\nیک پلن انتخاب کن:" : "فعلاً پلن فعالی وجود ندارد.",
+    [...results.map(p => [btn(`💎 ${p.name} | ${fa(p.price_toman)} تومان`, `buy:${p.id}`)]), HOME]);
+}
 
-  if (text === "/start" || text.startsWith("/start ")) {
-    return start(env, uid);
+async function orders(env, ctx) {
+  const { results } = await env.DB.prepare("SELECT public_id,plan_name,amount_toman,status,created_at FROM bot_orders WHERE telegram_id=? ORDER BY id DESC LIMIT 5").bind(ctx.uid).all();
+  return show(env, ctx, "🧾 آخرین سفارش‌ها\n\n" + (results.map(o =>
+    `${o.public_id} | ${o.plan_name}\n${fa(o.amount_toman)} تومان | ${day(o.created_at)}\n${STATUS[o.status] || o.status}`).join("\n\n") || "هنوز سفارشی نداری."), [HOME]);
+}
+
+async function devices(env, ctx) {
+  const { results } = await env.DB.prepare("SELECT rowid AS n,install_id,last_seen FROM bot_app_links WHERE telegram_id=? ORDER BY created_at").bind(ctx.uid).all();
+  return show(env, ctx, "📱 دستگاه‌های من\n\n" + (results.map(d => `• ${d.install_id.slice(0, 6)} | آخرین فعالیت: ${day(d.last_seen)}`).join("\n") || "دستگاهی متصل نیست."),
+    [...results.map(d => [btn(`❌ حذف ${d.install_id.slice(0, 6)}`, `deldev:${d.n}`)]), [btn("🚫 ابطال کد ۱۵ کاراکتری", "revoke")], HOME]);
+}
+
+async function buy(env, ctx, planId) {
+  const p = await env.DB.prepare("SELECT * FROM bot_plans WHERE id=? AND active=1").bind(planId).first();
+  if (!p) return show(env, ctx, "این پلن دیگر فعال نیست.", [HOME]);
+  // A repeated tap reuses the open order.
+  let o = await env.DB.prepare("SELECT public_id,amount_toman FROM bot_orders WHERE telegram_id=? AND plan_id=? AND status='awaiting_payment'").bind(ctx.uid, planId).first();
+  if (!o) {
+    o = { public_id: "NX-" + crypto.randomUUID().slice(0, 8).toUpperCase(), amount_toman: p.price_toman };
+    await env.DB.prepare("INSERT INTO bot_orders(public_id,telegram_id,plan_id,plan_name,duration_days,amount_toman,status,created_at) VALUES(?,?,?,?,?,?,'awaiting_payment',?)")
+      .bind(o.public_id, ctx.uid, planId, p.name, p.duration_days, p.price_toman, Date.now()).run();
   }
+  const pay = await env.DB.prepare("SELECT v FROM bot_meta WHERE k='payment_instructions'").first();
+  return show(env, ctx, `🧾 سفارش ${o.public_id}\n💎 ${p.name} (${fa(p.duration_days)} روز)\n💳 ${fa(o.amount_toman)} تومان\n\n${pay?.v || "روش پرداخت هنوز تنظیم نشده است."}\n\n📎 پس از پرداخت، عکس رسید را بفرست.`,
+    [[btn("⬅️ بازگشت", "plans")], HOME]);
+}
 
-  if (/^\/link(?:@\w+)?$/.test(text)) {
-    return issueCode(env, uid);
+async function toAdmins(env, file, o) {
+  const sent = await Promise.all([...admins(env)].map(a => safe(tg(env, "sendPhoto", {
+    chat_id: Number(a), photo: file,
+    caption: `رسید سفارش ${o.public_id}\nکاربر: ${o.telegram_id}\nپلن: ${o.plan_name}\nمبلغ: ${fa(o.amount_toman)} تومان`,
+    reply_markup: kb([[btn("✅ تأیید", `approve:${o.id}`), btn("❌ رد", `reject:${o.id}`)]])
+  }))));
+  return sent.some(Boolean);
+}
+
+async function receipt(env, ctx, file) {
+  const o = await env.DB.prepare("SELECT * FROM bot_orders WHERE telegram_id=? AND status IN('awaiting_payment','review') ORDER BY status='awaiting_payment' DESC, id DESC LIMIT 1").bind(ctx.uid).first();
+  if (!o) return send(env, ctx.uid, "سفارش در انتظار پرداخت پیدا نشد.", [HOME]);
+  await env.DB.prepare("UPDATE bot_orders SET receipt_file_id=?,status='review' WHERE id=? AND status IN('awaiting_payment','review')").bind(file, o.id).run();
+  const ok = await toAdmins(env, file, o);
+  return send(env, ctx.uid, ok ? `✅ رسید سفارش ${o.public_id} برای بررسی ارسال شد.` : "⚠️ رسید ذخیره شد ولی به مدیر نرسید. کمی بعد دوباره بفرست.", [HOME]);
+}
+
+async function decide(env, ctx, act, id) {
+  const o = await env.DB.prepare("SELECT * FROM bot_orders WHERE id=?").bind(id).first();
+  const now = Date.now();
+  const update = env.DB.prepare("UPDATE bot_orders SET status=?,decided_at=? WHERE id=? AND status='review'").bind(act === "approve" ? "approved" : "rejected", now, id);
+  let changed;
+  if (act === "approve") {
+    // One transaction: the subscription is created only while the order is still in review.
+    const [ins] = await env.DB.batch([
+      env.DB.prepare(`INSERT INTO bot_subscriptions(telegram_id,order_id,plan_name,starts_at,expires_at,status,created_at)
+        SELECT telegram_id,id,plan_name,s,s+duration_days*86400000,'active',? FROM (
+          SELECT o.*, MAX(?, COALESCE((SELECT MAX(expires_at) FROM bot_subscriptions b WHERE b.telegram_id=o.telegram_id AND b.status='active'),0)) s
+          FROM bot_orders o WHERE o.id=? AND o.status='review')`).bind(now, now, id),
+      update
+    ]);
+    changed = ins.meta.changes;
+  } else {
+    changed = (await update.run()).meta.changes;
   }
+  if (!changed) return send(env, ctx.uid, "این سفارش قبلاً بررسی شده است.");
+  await safe(send(env, o.telegram_id, act === "approve"
+    ? `✅ پرداخت سفارش ${o.public_id} تأیید شد و اشتراک فعال است.`
+    : `❌ رسید سفارش ${o.public_id} رد شد. برای پیگیری به پشتیبانی پیام بده.`, [HOME]));
+  if (act === "approve") await safe(issueCode(env, Number(o.telegram_id)));
+  return send(env, ctx.uid, act === "approve" ? "اشتراک فعال شد." : "سفارش رد شد.");
+}
 
-  if (text === "/plans" || text === "🛒 خرید اشتراک") {
-    const rows = (
-      await env.DB.prepare(
-        `SELECT id,name,duration_days,price_toman
-        FROM bot_plans
-        WHERE active=1
-        ORDER BY price_toman`
-      ).all()
-    ).results || [];
-
-    if (!rows.length) {
-      return send(env, uid, "فعلاً پلن فعالی وجود ندارد.");
-    }
-
-    return send(
-      env,
-      uid,
-      "پلن موردنظرت را انتخاب کن:",
-      [
-        ...rows.map(p => [{
-          text: `${p.name} | ${p.duration_days} روز | ${Number(p.price_toman).toLocaleString("fa-IR")} تومان`,
-          callback_data: `buy:${p.id}`
-        }]),
-        [{ text: "بازگشت", callback_data: "home" }]
-      ]
-    );
+async function adminCommand(env, ctx, text) {
+  let m;
+  if (text === "/admin") return send(env, ctx.uid, "⚙️ دستورهای مدیر\n/pending\n/addplan نام | روز | قیمت\n/plans_admin\n/delplan شناسه\n/setpay متن\n/setnode لینک\n/testers شناسه,شناسه\n/offnode\n/maxdevices عدد\n/reply شناسه‌کاربر متن");
+  if (text === "/pending") {
+    const { results } = await env.DB.prepare("SELECT * FROM bot_orders WHERE status='review' ORDER BY id LIMIT 10").all();
+    for (const o of results) await toAdmins({ ...env, ADMIN_IDS: String(ctx.uid) }, o.receipt_file_id, o);
+    return send(env, ctx.uid, `در انتظار بررسی: ${fa(results.length)}`);
   }
-
-  if (m.photo?.length) {
-    const order = await env.DB.prepare(
-      `SELECT id,public_id
-      FROM bot_orders
-      WHERE telegram_id=?
-      AND status='awaiting_payment'
-      ORDER BY id DESC
-      LIMIT 1`
-    ).bind(uid).first();
-
-    if (!order) {
-      return send(env, uid, "سفارش در انتظار پرداخت پیدا نشد.");
-    }
-
-    const file = m.photo[m.photo.length - 1].file_id;
-
-    await env.DB.prepare(
-      `UPDATE bot_orders
-      SET receipt_file_id=?,status='review'
-      WHERE id=?`
-    ).bind(file, order.id).run();
-
-    for (const aid of admins(env)) {
-      await tg(env, "sendPhoto", {
-        chat_id: Number(aid),
-        photo: file,
-        caption: `رسید سفارش ${order.public_id}\nکاربر: ${uid}`,
-        reply_markup: kb([
-          [
-            { text: "تأیید پرداخت", callback_data: `approve:${order.id}` },
-            { text: "رد پرداخت", callback_data: `reject:${order.id}` }
-          ]
-        ])
-      });
-    }
-
-    return send(
-      env,
-      uid,
-      `رسید سفارش ${order.public_id} برای بررسی ارسال شد.`
-    );
+  if ((m = text.match(/^\/addplan\s+([^|]+)\|\s*(\d+)\s*\|\s*(\d+)$/)) && +m[2] > 0 && +m[3] > 0) {
+    await env.DB.prepare("INSERT INTO bot_plans(name,duration_days,price_toman,created_at) VALUES(?,?,?,?)").bind(m[1].trim(), +m[2], +m[3], Date.now()).run();
+    return send(env, ctx.uid, "پلن اضافه شد.");
   }
-
-  if (text === "🆘 پشتیبانی" || text === "/support") {
-    await env.DB.prepare(
-      `INSERT INTO bot_support
-      (telegram_id,message,created_at)
-      VALUES(?,?,?)`
-    ).bind(uid, "درخواست پشتیبانی", now).run();
-
-    return send(env, uid, "پیامت را در پیام بعدی بنویس.");
+  if (text === "/plans_admin") {
+    const { results } = await env.DB.prepare("SELECT id,name,price_toman,active FROM bot_plans").all();
+    return send(env, ctx.uid, results.map(p => `${p.id}) ${p.name} | ${fa(p.price_toman)} ${p.active ? "🟢" : "🔴"}`).join("\n") || "پلنی نیست.");
   }
+  if ((m = text.match(/^\/delplan\s+(\d+)$/))) {
+    await env.DB.prepare("UPDATE bot_plans SET active=0 WHERE id=?").bind(+m[1]).run();
+    return send(env, ctx.uid, "پلن غیرفعال شد.");
+  }
+  if ((m = text.match(/^\/setpay\s+([\s\S]+)$/))) {
+    await env.DB.prepare("INSERT INTO bot_meta(k,v) VALUES('payment_instructions',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(m[1]).run();
+    return send(env, ctx.uid, "روش پرداخت ذخیره شد.");
+  }
+  if ((m = text.match(/^\/maxdevices\s+([1-9]\d?)$/))) {
+    await env.DB.prepare("INSERT INTO bot_meta(k,v) VALUES('max_devices',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(m[1]).run();
+    return send(env, ctx.uid, "ذخیره شد.");
+  }
+  if ((m = text.match(/^\/(setnode|testers)\s+(\S+)$/))) {
+    const [, cmd, v] = m;
+    if (cmd === "setnode" ? !v.startsWith("vless://") : !/^\d+(,\d+)*$/.test(v)) return send(env, ctx.uid, "مقدار نادرست است.");
+    await env.DB.prepare("INSERT INTO bot_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(cmd === "setnode" ? "test_node" : "testers", v).run();
+    return send(env, ctx.uid, "ذخیره شد.");
+  }
+  if (text === "/offnode") {
+    await env.DB.prepare("DELETE FROM bot_meta WHERE k='test_node'").run();
+    return send(env, ctx.uid, "اتصال آزمایشی خاموش شد.");
+  }
+  if ((m = text.match(/^\/reply\s+(\d+)\s+([\s\S]+)$/))) {
+    const ok = await safe(send(env, +m[1], `🎫 پاسخ پشتیبانی NEXORA:\n${m[2]}`));
+    return send(env, ctx.uid, ok ? "ارسال شد." : "ارسال نشد.");
+  }
+  return send(env, ctx.uid, "دستور نادرست است. /admin");
+}
 
+async function handleMessage(env, msg) {
+  const uid = msg.from.id, now = Date.now(), text = (msg.text || "").trim();
+  const ctx = { uid, name: msg.from.first_name || "" };
+  await env.DB.prepare("INSERT INTO bot_users(telegram_id,username,first_name,created_at,last_seen) VALUES(?,?,?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name,last_seen=excluded.last_seen")
+    .bind(uid, msg.from.username || "", ctx.name, now, now).run();
+  if (text === "/start store") return plans(env, ctx);
+  if (/^\/start(\s|$)/.test(text)) return home(env, ctx);
+  if (/^\/link(?:@\w+)?$/.test(text)) return issueCode(env, uid);
+  if (text === "/plans") return plans(env, ctx);
+  if (msg.photo?.length) return receipt(env, ctx, msg.photo[msg.photo.length - 1].file_id);
+  if (text === "/support") return send(env, uid, "🎫 پیامت را بنویس تا برای پشتیبانی ارسال شود.", [HOME]);
+  if (admins(env).has(String(uid))) return adminCommand(env, ctx, text);
   if (text && !text.startsWith("/")) {
-    await env.DB.prepare(
-      `INSERT INTO bot_support
-      (telegram_id,message,created_at)
-      VALUES(?,?,?)`
-    ).bind(uid, text, now).run();
-
-    for (const aid of admins(env)) {
-      await send(
-        env,
-        Number(aid),
-        `پیام پشتیبانی از ${uid}:\n${text}`
-      );
-    }
-
-    return send(env, uid, "پیامت برای پشتیبانی ثبت شد.");
+    await env.DB.prepare("INSERT INTO bot_support(telegram_id,message,created_at) VALUES(?,?,?)").bind(uid, text, now).run();
+    for (const a of admins(env)) await safe(send(env, Number(a), `پیام پشتیبانی از ${uid}:\n${text}\n\nپاسخ: /reply ${uid} متن`));
+    return send(env, uid, "✅ پیامت ثبت شد.", [HOME]);
   }
-
-  return send(env, uid, "از منوی /start استفاده کن.");
+  return home(env, ctx);
 }
 
 async function callback(env, q) {
-  const uid = q.from.id;
-  const data = q.data || "";
-
-  await tg(env, "answerCallbackQuery", {
-    callback_query_id: q.id
-  });
-
-  if (data === "home") return start(env, uid);
-
-  if (data === "link") {
-    return send(
-      env,
-      uid,
-      "برای دریافت کد اتصال ۶ رقمی، دستور /link را بفرست."
-    );
+  const uid = q.from.id, data = q.data || "";
+  const ctx = { uid, name: q.from.first_name || "", mid: q.message?.text ? q.message.message_id : null };
+  await safe(tg(env, "answerCallbackQuery", { callback_query_id: q.id }));
+  if (data === "home") return home(env, ctx);
+  if (data === "plans") return plans(env, ctx);
+  if (data === "orders") return orders(env, ctx);
+  if (data === "devices") return devices(env, ctx);
+  if (data.startsWith("deldev:")) {
+    await env.DB.prepare("DELETE FROM bot_app_links WHERE rowid=? AND telegram_id=?").bind(Number(data.slice(7)), uid).run();
+    return devices(env, ctx);
   }
-
-  if (data === "plans") {
-    return handleMessage(env, {
-      from: q.from,
-      chat: { id: uid },
-      text: "/plans"
-    });
+  if (data === "revoke") {
+    await env.DB.prepare("DELETE FROM bot_activation WHERE telegram_id=?").bind(uid).run();
+    return show(env, ctx, "کد ۱۵ کاراکتری باطل شد. برای کد جدید، برنامه را دوباره با کد ۶ رقمی متصل کن.", [HOME]);
   }
-
   if (data === "mysub") {
     const s = await activeSub(env.DB, uid, Date.now());
-
-    return send(
-      env,
-      uid,
-      s
-        ? `اشتراک فعال: ${s.plan_name}\nانقضا: ${new Date(s.expires_at).toLocaleString("fa-IR")}`
-        : "اشتراک فعالی برای حسابت پیدا نشد."
-    );
+    return show(env, ctx, s ? `💎 ${s.plan_name}\n📅 انقضا: ${day(s.expires_at)}` : "اشتراک فعالی نداری.", [[btn("🛒 خرید / تمدید", "plans")], HOME]);
   }
-
-  if (data.startsWith("buy:")) {
-    const id = Number(data.slice(4));
-
-    const p = await env.DB.prepare(
-      "SELECT * FROM bot_plans WHERE id=? AND active=1"
-    ).bind(id).first();
-
-    if (!p) {
-      return send(env, uid, "این پلن دیگر فعال نیست.");
-    }
-
-    const publicId =
-      "NX-" + crypto.randomUUID().slice(0, 8).toUpperCase();
-
-    await env.DB.prepare(
-      `INSERT INTO bot_orders
-      (public_id,telegram_id,plan_id,plan_name,
-      duration_days,amount_toman,status,created_at)
-      VALUES(?,?,?,?,?,?,?,?)`
-    ).bind(
-      publicId,
-      uid,
-      id,
-      p.name,
-      p.duration_days,
-      p.price_toman,
-      "awaiting_payment",
-      Date.now()
-    ).run();
-
-    const pay = await env.DB.prepare(
-      "SELECT v FROM bot_meta WHERE k='payment_instructions'"
-    ).first();
-
-    return send(
-      env,
-      uid,
-      `سفارش ${publicId} ثبت شد.
-پلن: ${p.name}
-مبلغ: ${Number(p.price_toman).toLocaleString("fa-IR")} تومان
-
-${pay?.v || "روش پرداخت هنوز تنظیم نشده است."}
-
-پس از پرداخت، تصویر رسید را ارسال کن.`
-    );
-  }
-
-  const admin = admins(env).has(String(uid));
-
-  if (admin && /^(approve|reject):/.test(data)) {
-    const [act, idstr] = data.split(":");
-    const id = Number(idstr);
-
-    const o = await env.DB.prepare(
-      "SELECT * FROM bot_orders WHERE id=? AND status='review'"
-    ).bind(id).first();
-
-    if (!o) {
-      return send(env, uid, "این سفارش در انتظار بررسی نیست.");
-    }
-
-    if (act === "approve") {
-      const now = Date.now();
-
-      const cur = await env.DB.prepare(
-        `SELECT MAX(expires_at) e
-        FROM bot_subscriptions
-        WHERE telegram_id=? AND status='active' AND expires_at>?`
-      ).bind(o.telegram_id, now).first();
-
-      const starts = Math.max(now, Number(cur?.e || 0));
-      const expires = starts + Number(o.duration_days) * 86400000;
-
-      await env.DB.prepare(
-        `UPDATE bot_orders
-        SET status='approved',decided_at=?
-        WHERE id=? AND status='review'`
-      ).bind(now, id).run();
-
-      await env.DB.prepare(
-        `INSERT INTO bot_subscriptions
-        (telegram_id,order_id,plan_name,starts_at,
-        expires_at,status,created_at)
-        VALUES(?,?,?,?,?,'active',?)`
-      ).bind(
-        o.telegram_id,
-        id,
-        o.plan_name,
-        starts,
-        expires,
-        now
-      ).run();
-
-      await send(
-        env,
-        o.telegram_id,
-        `پرداخت سفارش ${o.public_id} تأیید شد.`
-      );
-
-      await issueCode(env, Number(o.telegram_id));
-
-      return send(env, uid, "اشتراک فعال شد.");
-    }
-
-    await env.DB.prepare(
-      `UPDATE bot_orders
-      SET status='rejected',decided_at=?
-      WHERE id=? AND status='review'`
-    ).bind(Date.now(), id).run();
-
-    await send(
-      env,
-      o.telegram_id,
-      `رسید سفارش ${o.public_id} رد شد.`
-    );
-
-    return send(env, uid, "سفارش رد شد.");
-  }
-
+  if (data === "link") return show(env, ctx, "🔑 کد ۶ رقمی، وضعیت اشتراک را در برنامه NEXORA نمایش می‌دهد.", [[btn("دریافت کد", "code")], HOME]);
+  if (data === "code") return issueCode(env, uid);
+  if (data === "support") return show(env, ctx, "🎫 پیامت را بنویس تا برای پشتیبانی ارسال شود.", [HOME]);
+  if (data.startsWith("buy:")) return buy(env, ctx, Number(data.slice(4)));
+  const m = data.match(/^(approve|reject):(\d+)$/);
+  if (m && admins(env).has(String(uid))) return decide(env, ctx, m[1], Number(m[2]));
   return send(env, uid, "دستور نامعتبر است.");
 }
 
@@ -516,11 +418,9 @@ export default {
     const u = new URL(request.url);
 
     if (request.method === "GET" && u.pathname === "/health") {
-      return json({
-        ok: true,
-        service: "nexora-bot",
-        database: !!env.DB
-      });
+      let database = false;
+      try { database = !!(await env.DB.prepare("SELECT 1 AS ok").first()); } catch {}
+      return json({ ok: database, service: "nexora-bot", database }, database ? 200 : 503);
     }
 
     if (
@@ -554,7 +454,8 @@ export default {
           hasCallback: !!upd.callback_query
         });
 
-        await schema(env.DB);
+        await ensureSchema(env.DB);
+        await saveBotName(env);
 
         if (
           upd.message?.chat?.type === "private" &&
