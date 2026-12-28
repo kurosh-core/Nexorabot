@@ -1,11 +1,11 @@
-name = "nexora-telegram-bot"
+name = "nexorabot"
 main = "src/worker.js"
 compatibility_date = "2026-12-28"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "nexora-db"
-database_id = "PASTE_YOUR_EXISTING_D1_DATABASE_ID"
+database_id = "cdb6a451-929a-4c7d-9b6f-f3158124c5f6"
 
 [vars]
 CONTROL_BASE_URL = "https://nexorapanil.saman431506.workers.dev"
