@@ -250,6 +250,28 @@ async function pending(env, ctx, text) {
   return true;
 }
 
+// Forced channel membership. The bot must be an admin of the channel.
+async function joined(env, uid) {
+  const ch = await meta(env.DB, "channel");
+  if (!ch || admins(env).has(String(uid))) return true;
+  try {
+    const m = await tgRaw(env, "getChatMember", { chat_id: ch, user_id: uid });
+    const status = (m?.result || m)?.status;
+    if (status !== "left" && status !== "kicked") return true;
+  } catch (e) { console.error("NEXORA JOIN", e.message); return true; }
+  await send(env, uid, "🔒 برای استفاده از ربات اول در کانال ما عضو شو.", [[{ text: "📣 عضویت در کانال", url: "https://t.me/" + ch.slice(1) }], [btn("✅ عضو شدم", "home")]]);
+  return false;
+}
+
+async function remaining(env, ctx) {
+  const now = Date.now(), s = await activeSub(env.DB, ctx.uid, now);
+  if (!s) return show(env, ctx, "اشتراک فعالی نداری.", [[btn("🛒 فروشگاه", "plans")], HOME]);
+  const left = s.expires_at - now, total = Math.max(s.expires_at - s.starts_at, left);
+  const full = Math.max(1, Math.round(left / total * 10));
+  return show(env, ctx, `⏳ باقی‌مانده اشتراک\n\n${"🟩".repeat(full)}${"⬜️".repeat(10 - full)}\n${fa(Math.floor(left / 86400000))} روز و ${fa(Math.floor(left % 86400000 / 3600000))} ساعت\n📅 پایان: ${day(s.expires_at)}\n📊 حجم: اندازه‌گیری نمی‌شود`,
+    [[btn("🔄 به‌روزرسانی", "left"), btn("🛒 تمدید", "plans")], [btn("📱 دستگاه‌ها", "devices"), btn("🧾 سفارش‌ها", "orders")], HOME]);
+}
+
 async function proCallback(env, ctx, data) {
   const db = env.DB, now = Date.now(), isAdmin = admins(env).has(String(ctx.uid));
   const [area, act, arg, extra] = data.split(":");
@@ -262,6 +284,7 @@ async function proCallback(env, ctx, data) {
     const keys = Object.keys(HELP);
     if (!act) return show(env, ctx, "📚 مرکز راهنما", [...pairs(keys.map((k, i) => btn(`📘 ${k}`, `help:${i}`))), HOME]);
     const list = HELP[keys[act]];
+    if (!list || (arg !== undefined && !list[arg])) return;
     if (arg === undefined) return show(env, ctx, `📘 ${keys[act]}`, [...list.map((q, i) => [btn(q[0], `help:${act}:${i}`)]), [btn("⬅️ راهنما", "help")], HOME]);
     return show(env, ctx, `❓ ${list[arg][0]}\n\n${list[arg][1]}`, [[btn("⬅️ بازگشت", `help:${act}`), btn("🎫 تیکت", "support")], HOME]);
   }
@@ -370,11 +393,12 @@ async function home(env, ctx) {
     ? `🟢 اشتراک: فعال\n💎 پلن: ${s.plan_name}\n📅 انقضا: ${day(s.expires_at)} (${fa(Math.ceil((s.expires_at - now) / 86400000))} روز)`
     : "⚪️ اشتراک: ندارید";
   return show(env, ctx,
-    `◼️ NEXORA TECHNOLOGIES\nConnect the Future.\n\nسلام ${ctx.name} 👋\n🆔 ${ctx.uid}\n\n${sub}`,
+    `◼️ NEXORA TECHNOLOGIES\nConnect the Future.\n\nسلام ${ctx.name} 👋\n🆔 ${ctx.uid}\n\n${sub}${(await meta(env.DB, "botad")) ? "\n\n📢 " + (await meta(env.DB, "botad")) : ""}`,
     [
       [btn("🛒 فروشگاه", "plans"), btn("💎 اشتراک من", "mysub")],
       [btn("🔑 کد فعال‌سازی", "code"), btn("🧾 سفارش‌ها", "orders")],
       [btn("📱 دستگاه‌های من", "devices"), btn("🎫 پشتیبانی", "support")],
+      [btn("⏳ زمان باقی‌مانده", "left")],
       [btn("📚 راهنما", "help"), btn("🎨 رنگ دکمه‌ها", "settings")],
       ...(admins(env).has(String(ctx.uid)) ? [[btn("👑 پنل مدیریت", "adm")]] : [])
     ]);
@@ -394,8 +418,8 @@ async function orders(env, ctx) {
 
 async function devices(env, ctx) {
   const { results } = await env.DB.prepare("SELECT rowid AS n,install_id,last_seen FROM bot_app_links WHERE telegram_id=? ORDER BY created_at").bind(ctx.uid).all();
-  return show(env, ctx, "📱 دستگاه‌های من\n\n" + (results.map(d => `• ${d.install_id.slice(0, 6)} | آخرین فعالیت: ${day(d.last_seen)}`).join("\n") || "دستگاهی متصل نیست."),
-    [...results.map(d => [btn(`❌ حذف ${d.install_id.slice(0, 6)}`, `deldev:${d.n}`)]), [btn("🚫 ابطال کد ۱۵ کاراکتری", "revoke")], HOME]);
+  return show(env, ctx, "📱 دستگاه‌های من\n\n" + (results.map(d => `• ${d.install_id.includes("--") ? d.install_id.split("--")[0] : d.install_id.slice(0, 6)} | آخرین فعالیت: ${day(d.last_seen)}`).join("\n") || "دستگاهی متصل نیست."),
+    [...results.map(d => [btn(`❌ حذف ${d.install_id.split("--")[0].slice(0, 20)}`, `deldev:${d.n}`)]), [btn("🚫 ابطال کد ۱۵ کاراکتری", "revoke")], HOME]);
 }
 
 async function supportMenu(env, ctx) {
@@ -463,6 +487,9 @@ async function decide(env, ctx, act, id) {
 
 const BACK = [btn("⬅️ پنل مدیریت", "adm")];
 const ASK = {
+  channel: "🔒 آیدی کانال را بفرست (مثل @mychannel) یا off",
+  ad: "📱 متن تبلیغ برنامه را بفرست (در خط آخر می‌توانی لینک https بگذاری) یا off",
+  botad: "📢 متن تبلیغ ربات را بفرست یا off",
   setnode: "🌐 لینک سرور را بفرست (trojan / vless / vmess / ss)",
   addplan: "➕ بفرست: نام | روز | قیمت",
   setpay: "💳 متن روش پرداخت را بفرست",
@@ -498,6 +525,8 @@ async function adminMenu(env, ctx, data) {
     [btn("🔎 رسیدها", "adm:pending"), btn("📦 پلن‌ها", "adm:plans")],
     [btn("🌐 تنظیم سرور", "adm:setnode"), btn("⛔️ خاموشی سرور", "adm:off")],
     [btn("💳 روش پرداخت", "adm:setpay"), btn("🎁 هدیه اشتراک", "adm:gift")],
+    [btn("🔒 عضویت اجباری", "adm:channel")],
+    [btn("📱 تبلیغ برنامه", "adm:ad"), btn("📢 تبلیغ ربات", "adm:botad")],
     [btn("🎫 تیکت‌ها", "a:tickets:open"), btn("👥 کاربران", "a:users:0")],
     [btn("📢 پیام همگانی", "a:bcast"), btn("🧪 ۷ روز برای خودم", "adm:me")],
     HOME
@@ -563,6 +592,13 @@ async function adminCommand(env, ctx, text) {
     await env.DB.prepare("DELETE FROM bot_meta WHERE k='test_node'").run();
     return send(env, ctx.uid, "اتصال آزمایشی خاموش شد.");
   }
+  if ((m = text.match(/^\/(channel|ad|botad)\s+([\s\S]{1,600})$/))) {
+    const [, key, v] = m;
+    if (key === "channel" && v !== "off" && !/^@[A-Za-z]\w{3,}$/.test(v)) return send(env, ctx.uid, "آیدی کانال نادرست است.", [BACK]);
+    if (v === "off") await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind(key).run();
+    else await setMeta(env.DB, key, v);
+    return send(env, ctx.uid, "✅ ذخیره شد.", [BACK]);
+  }
   if ((m = text.match(/^\/reply\s+(\d+)\s+([\s\S]+)$/))) {
     const ok = await safe(send(env, +m[1], `🎫 پاسخ پشتیبانی NEXORA:\n${m[2]}`));
     return send(env, ctx.uid, ok ? "ارسال شد." : "ارسال نشد.");
@@ -571,6 +607,7 @@ async function adminCommand(env, ctx, text) {
 }
 
 async function handleMessage(env, msg) {
+  if (!(await joined(env, msg.from.id))) return;
   const uid = msg.from.id, now = Date.now(), text = (msg.text || "").trim();
   const ctx = { uid, name: msg.from.first_name || "" };
   await env.DB.prepare("INSERT INTO bot_users(telegram_id,username,first_name,created_at,last_seen) VALUES(?,?,?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name,last_seen=excluded.last_seen")
@@ -592,7 +629,9 @@ async function callback(env, q) {
   const uid = q.from.id, data = q.data || "";
   const ctx = { uid, name: q.from.first_name || "", mid: q.message?.text ? q.message.message_id : null };
   await safe(tg(env, "answerCallbackQuery", { callback_query_id: q.id }));
+  if (!(await joined(env, uid))) return;
   if (data === "home") return home(env, ctx);
+  if (data === "left") return remaining(env, ctx);
   if (data === "plans") return plans(env, ctx);
   if (data === "orders") return orders(env, ctx);
   if (data === "devices") return devices(env, ctx);
@@ -626,6 +665,13 @@ export default {
       let database = false;
       try { database = !!(await env.DB.prepare("SELECT 1 AS ok").first()); } catch {}
       return json({ ok: database, service: "nexora-bot", database }, database ? 200 : 503);
+    }
+
+    if (request.method === "GET" && new URL(request.url).pathname === "/app/ad") {
+      await ensureSchema(env.DB);
+      const raw = await meta(env.DB, "ad");
+      const url = raw.match(/https:\/\/\S+\s*$/)?.[0].trim() || "";
+      return json({ text: raw.replace(url, "").trim(), url });
     }
 
     if (
