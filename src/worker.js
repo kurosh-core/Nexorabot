@@ -154,44 +154,30 @@ async function saveBotName(env) {
   } catch (e) { console.error("NEXORA BOTNAME", e.message); }
 }
 
-async function issueCode(env, uid) {
-  const db = env.DB;
-  const now = Date.now();
+const meta = async (db, k) => (await db.prepare("SELECT v FROM bot_meta WHERE k=?").bind(k).first())?.v || "";
+const setMeta = (db, k, v) => db.prepare("INSERT INTO bot_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(k, v).run();
 
-  const rnd = crypto.getRandomValues(new Uint32Array(1))[0] % 900000;
-  const code = String(100000 + rnd);
-  const hash = await sha(code);
-
-  const last = await db.prepare(
-    "SELECT created_at FROM bot_link_codes WHERE telegram_id=? AND used_at IS NULL"
-  ).bind(uid).first();
-  if (last && now - last.created_at < 60000) {
-    return send(env, uid, "⏳ برای دریافت کد جدید یک دقیقه صبر کن.");
+// 15-character activation code. Only its hash is stored; a new one revokes the old one.
+async function issueCode(env, uid, replace = true) {
+  const db = env.DB, now = Date.now();
+  if (!(await activeSub(db, uid, now))) {
+    return send(env, uid, "⚠️ برای دریافت کد به اشتراک فعال نیاز داری.", [[{ text: "🛒 فروشگاه", callback_data: "plans" }]]);
   }
-
-  await db.prepare(
-    `DELETE FROM bot_link_codes
-    WHERE telegram_id=? OR expires_at<=? OR used_at IS NOT NULL`
-  ).bind(uid, now).run();
-
-  await db.prepare(
-    `INSERT INTO bot_link_codes
-    (code_hash,telegram_id,created_at,expires_at,used_at)
-    VALUES(?,?,?,?,NULL)`
-  ).bind(hash, uid, now, now + 600000).run();
-
-  await send(
-    env,
-    uid,
-    `کد اتصال NEXORA:
-
-${code}
-
-اعتبار: ۱۰ دقیقه
-این کد فقط یک‌بار قابل استفاده است.
-
-اگر منقضی شد، دوباره دستور /link را بفرست.`
-  );
+  const old = await db.prepare("SELECT created_at FROM bot_activation WHERE telegram_id=?").bind(uid).first();
+  if (old && !replace) return;
+  if (old && now - old.created_at < 60000) return send(env, uid, "⏳ برای کد جدید یک دقیقه صبر کن.");
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const code = Array.from(crypto.getRandomValues(new Uint8Array(15)), x => abc[x % 32]).join("");
+  await db.prepare("INSERT INTO bot_activation(telegram_id,code_hash,created_at) VALUES(?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET code_hash=excluded.code_hash,created_at=excluded.created_at")
+    .bind(uid, await sha(code), now).run();
+  // The panel hands the server only to ids in this list.
+  const ids = new Set((await meta(db, "testers")).split(",").filter(Boolean));
+  await setMeta(db, "testers", [...ids.add(String(uid))].join(","));
+  return tg(env, "sendMessage", {
+    chat_id: uid, parse_mode: "HTML",
+    text: `🔑 کد فعال‌سازی NEXORA\n\n<code>${code}</code>\n\nروی کد بزن تا کپی شود.\nبرنامه ← تنظیمات ← حساب NEXORA`,
+    reply_markup: kb([[{ text: "🔄 کد جدید", callback_data: "code" }, { text: "🏠 خانه", callback_data: "home" }]])
+  });
 }
 
 async function activeSub(db, uid, now) {
@@ -238,8 +224,9 @@ async function home(env, ctx) {
     `◼️ NEXORA TECHNOLOGIES\nConnect the Future.\n\nسلام ${ctx.name} 👋\n🆔 ${ctx.uid}\n\n${sub}`,
     [
       [btn("🛒 فروشگاه", "plans"), btn("💎 اشتراک من", "mysub")],
-      [btn("🔑 فعال‌سازی", "link"), btn("🧾 سفارش‌ها", "orders")],
-      [btn("📱 دستگاه‌های من", "devices"), btn("🎫 پشتیبانی", "support")]
+      [btn("🔑 کد فعال‌سازی", "code"), btn("🧾 سفارش‌ها", "orders")],
+      [btn("📱 دستگاه‌های من", "devices"), btn("🎫 پشتیبانی", "support")],
+      ...(admins(env).has(String(ctx.uid)) ? [[btn("👑 پنل مدیریت", "adm")]] : [])
     ]);
 }
 
@@ -315,11 +302,71 @@ async function decide(env, ctx, act, id) {
   await safe(send(env, o.telegram_id, act === "approve"
     ? `✅ پرداخت سفارش ${o.public_id} تأیید شد و اشتراک فعال است.`
     : `❌ رسید سفارش ${o.public_id} رد شد. برای پیگیری به پشتیبانی پیام بده.`, [HOME]));
-  if (act === "approve") await safe(issueCode(env, Number(o.telegram_id)));
+  if (act === "approve") await safe(issueCode(env, Number(o.telegram_id), false));
   return send(env, ctx.uid, act === "approve" ? "اشتراک فعال شد." : "سفارش رد شد.");
 }
 
+const BACK = [btn("⬅️ پنل مدیریت", "adm")];
+const ASK = {
+  setnode: "🌐 لینک سرور را بفرست (trojan / vless / vmess / ss)",
+  addplan: "➕ بفرست: نام | روز | قیمت",
+  setpay: "💳 متن روش پرداخت را بفرست",
+  gift: "🎁 بفرست: شناسه‌کاربر تعداد‌روز"
+};
+
+async function adminMenu(env, ctx, data) {
+  const db = env.DB, now = Date.now();
+  await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
+  const key = data.slice(4);
+  if (ASK[key]) {
+    await setMeta(db, "ask:" + ctx.uid, key);
+    return show(env, ctx, ASK[key], [BACK]);
+  }
+  if (key === "pending") return adminCommand(env, ctx, "/pending");
+  if (key === "off") await adminCommand(env, ctx, "/offnode");
+  if (key === "me") await gift(env, ctx, ctx.uid, 7);
+  if (key === "plans") {
+    const { results } = await db.prepare("SELECT id,name,price_toman FROM bot_plans WHERE active=1").all();
+    return show(env, ctx, "📦 برای حذف روی پلن بزن:", [...results.map(p => [btn(`🗑 ${p.name} | ${fa(p.price_toman)}`, `adm:del:${p.id}`)]), [btn("➕ پلن جدید", "adm:addplan")], BACK]);
+  }
+  if (key.startsWith("del:")) {
+    await db.prepare("UPDATE bot_plans SET active=0 WHERE id=?").bind(Number(key.slice(4))).run();
+    return adminMenu(env, ctx, "adm:plans");
+  }
+  const n = async (q, ...a) => fa((await db.prepare(q).bind(...a).first()).n);
+  return show(env, ctx, `👑 پنل مدیریت NEXORA
+
+👥 کاربران: ${await n("SELECT COUNT(*) n FROM bot_users")}
+💎 اشتراک فعال: ${await n("SELECT COUNT(DISTINCT telegram_id) n FROM bot_subscriptions WHERE status='active' AND expires_at>?", now)}
+🔎 رسید منتظر: ${await n("SELECT COUNT(*) n FROM bot_orders WHERE status='review'")}
+🌐 سرور: ${(await meta(db, "test_node")) ? "🟢 تنظیم شده" : "🔴 تنظیم نشده"}`, [
+    [btn("🔎 رسیدها", "adm:pending"), btn("📦 پلن‌ها", "adm:plans")],
+    [btn("🌐 تنظیم سرور", "adm:setnode"), btn("⛔️ خاموشی سرور", "adm:off")],
+    [btn("💳 روش پرداخت", "adm:setpay"), btn("🎁 هدیه اشتراک", "adm:gift")],
+    [btn("🧪 ۷ روز برای خودم", "adm:me")],
+    HOME
+  ]);
+}
+
+async function gift(env, ctx, to, days) {
+  const now = Date.now();
+  await env.DB.prepare("INSERT INTO bot_subscriptions(telegram_id,order_id,plan_name,starts_at,expires_at,status,created_at) VALUES(?,0,'هدیه',?,?,'active',?)")
+    .bind(to, now, now + days * 86400000, now).run();
+  await safe(send(env, to, `🎁 اشتراک ${fa(days)} روزه فعال شد.`, [[btn("🔑 دریافت کد", "code")]]));
+  return send(env, ctx.uid, "انجام شد.", [BACK]);
+}
+
 async function adminCommand(env, ctx, text) {
+  if (text === "/admin") return adminMenu(env, ctx, "adm");
+  const ask = await meta(env.DB, "ask:" + ctx.uid);
+  if (ask && !text.startsWith("/")) {
+    await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
+    if (ask === "gift") {
+      const g = text.match(/^(\d+)\s+(\d{1,4})$/);
+      return g ? gift(env, ctx, +g[1], +g[2]) : send(env, ctx.uid, "قالب نادرست است.", [BACK]);
+    }
+    text = `/${ask} ${text}`;
+  }
   let m;
   if (text === "/admin") return send(env, ctx.uid, "⚙️ دستورهای مدیر\n/pending\n/addplan نام | روز | قیمت\n/plans_admin\n/delplan شناسه\n/setpay متن\n/setnode لینک\n/testers شناسه,شناسه\n/offnode\n/maxdevices عدد\n/reply شناسه‌کاربر متن");
   if (text === "/pending") {
@@ -349,7 +396,7 @@ async function adminCommand(env, ctx, text) {
   }
   if ((m = text.match(/^\/(setnode|testers)\s+(\S+)$/))) {
     const [, cmd, v] = m;
-    if (cmd === "setnode" ? !v.startsWith("vless://") : !/^\d+(,\d+)*$/.test(v)) return send(env, ctx.uid, "مقدار نادرست است.");
+    if (cmd === "setnode" ? !/^(trojan|vless|vmess|ss):\/\//.test(v) : !/^\d+(,\d+)*$/.test(v)) return send(env, ctx.uid, "مقدار نادرست است.");
     await env.DB.prepare("INSERT INTO bot_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(cmd === "setnode" ? "test_node" : "testers", v).run();
     return send(env, ctx.uid, "ذخیره شد.");
   }
@@ -371,7 +418,7 @@ async function handleMessage(env, msg) {
     .bind(uid, msg.from.username || "", ctx.name, now, now).run();
   if (text === "/start store") return plans(env, ctx);
   if (/^\/start(\s|$)/.test(text)) return home(env, ctx);
-  if (/^\/link(?:@\w+)?$/.test(text)) return issueCode(env, uid);
+  if (/^\/(link|code)(?:@\w+)?$/.test(text)) return issueCode(env, uid);
   if (text === "/plans") return plans(env, ctx);
   if (msg.photo?.length) return receipt(env, ctx, msg.photo[msg.photo.length - 1].file_id);
   if (text === "/support") return send(env, uid, "🎫 پیامت را بنویس تا برای پشتیبانی ارسال شود.", [HOME]);
@@ -398,14 +445,14 @@ async function callback(env, q) {
   }
   if (data === "revoke") {
     await env.DB.prepare("DELETE FROM bot_activation WHERE telegram_id=?").bind(uid).run();
-    return show(env, ctx, "کد ۱۵ کاراکتری باطل شد. برای کد جدید، برنامه را دوباره با کد ۶ رقمی متصل کن.", [HOME]);
+    return show(env, ctx, "کد ۱۵ کاراکتری باطل شد. از دکمه «کد فعال‌سازی» کد جدید بگیر.", [HOME]);
   }
   if (data === "mysub") {
     const s = await activeSub(env.DB, uid, Date.now());
     return show(env, ctx, s ? `💎 ${s.plan_name}\n📅 انقضا: ${day(s.expires_at)}` : "اشتراک فعالی نداری.", [[btn("🛒 خرید / تمدید", "plans")], HOME]);
   }
-  if (data === "link") return show(env, ctx, "🔑 کد ۶ رقمی، وضعیت اشتراک را در برنامه NEXORA نمایش می‌دهد.", [[btn("دریافت کد", "code")], HOME]);
   if (data === "code") return issueCode(env, uid);
+  if (data.startsWith("adm") && admins(env).has(String(uid))) return adminMenu(env, ctx, data);
   if (data === "support") return show(env, ctx, "🎫 پیامت را بنویس تا برای پشتیبانی ارسال شود.", [HOME]);
   if (data.startsWith("buy:")) return buy(env, ctx, Number(data.slice(4)));
   const m = data.match(/^(approve|reject):(\d+)$/);
