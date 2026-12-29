@@ -27,7 +27,7 @@ function admins(env) {
   );
 }
 
-async function tg(env, method, payload) {
+async function tgRaw(env, method, payload) {
   const r = await fetch(
     `https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,
     {
@@ -136,6 +136,8 @@ async function schema(db) {
     )`
   ];
 
+  sql.push("CREATE TABLE IF NOT EXISTS bot_tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, category TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS bot_ticket_msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, from_admin INTEGER NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)");
   for (const q of sql) await db.prepare(q).run();
 }
 
@@ -178,6 +180,153 @@ async function issueCode(env, uid, replace = true) {
     text: `🔑 کد فعال‌سازی NEXORA\n\n<code>${code}</code>\n\nروی کد بزن تا کپی شود.\nبرنامه ← تنظیمات ← حساب NEXORA`,
     reply_markup: kb([[{ text: "🔄 کد جدید", callback_data: "code" }, { text: "🏠 خانه", callback_data: "home" }]])
   });
+}
+
+// ---------- NEXORA PRO: colours, help centre, tickets, admin ----------
+const THEMES = { mix: "🌈 ترکیبی", primary: "🔵 آبی", success: "🟢 سبز", danger: "🔴 قرمز", none: "⚫️ ساده" };
+
+async function tg(env, method, payload) {
+  const rows = payload?.reply_markup?.inline_keyboard;
+  if (rows) {
+    const theme = (await meta(env.DB, "style:" + payload.chat_id)) || "mix";
+    const auto = t => /^(❌|🗑|⛔|🚫)/u.test(t) ? "danger" : /^(✅|➕|💎|🛒|🎁)/u.test(t) ? "success" : "primary";
+    const paint = b => theme === "none" ? b : { ...b, style: theme === "mix" ? auto(b.text) : theme };
+    payload = { ...payload, reply_markup: { inline_keyboard: rows.map(r => r.map(paint)) } };
+  }
+  return tgRaw(env, method, payload);
+}
+
+const pairs = list => list.reduce((a, b, i) => (i % 2 ? a[a.length - 1].push(b) : a.push([b]), a), []);
+
+const HELP = {
+  "شروع": [["NEXORA چیست؟", "سرویس اشتراک و برنامه اتصال NEXORA."], ["چطور شروع کنم؟", "پلن بخر، کد فعال‌سازی بگیر و در برنامه وارد کن."], ["کد را کجا وارد کنم؟", "برنامه ← خانه ← کد فعال‌سازی."], ["نصب برنامه", "فایل APK رسمی را نصب کن."]],
+  "خرید": [["چطور بخرم؟", "فروشگاه ← انتخاب پلن ← پرداخت ← ارسال عکس رسید."], ["تأیید چقدر طول می‌کشد؟", "پس از بررسی مدیر پیام می‌گیری."], ["تمدید", "دوباره خرید کن؛ روزها به اشتراک فعلی اضافه می‌شود."], ["رسید رد شد", "یک تیکت پرداخت بفرست."]],
+  "اتصال": [["وصل نمی‌شود", "اینترنت را بررسی کن، برنامه را ببند و دوباره اتصال بزن."], ["سرعت کم است", "از ابزارهای برنامه تست سرعت بگیر و با دیتا و Wi-Fi مقایسه کن."], ["باتری", "در تنظیمات گوشی، محدودیت باتری برنامه را بردار."], ["قطع شدن مداوم", "VPN همیشه‌روشن را فعال کن."]],
+  "حساب": [["کد ۱۵ کاراکتری", "کد ورود دستگاه است؛ به کسی نده."], ["کد گم شد", "از منوی خانه کد جدید بگیر؛ کد قبلی باطل می‌شود."], ["حذف دستگاه", "دستگاه‌های من ← حذف."], ["سقف دستگاه", "اگر پر است یکی را حذف کن."]]
+};
+const CATS = { conn: "📡 اتصال", pay: "💳 پرداخت", sub: "💎 اشتراک", code: "🔑 فعال‌سازی", bug: "🐞 گزارش خطا", idea: "💡 پیشنهاد", other: "📝 سایر" };
+const TSTAT = { open: "🟠 باز", answered: "🟢 پاسخ داده شده", closed: "⚫️ بسته" };
+
+async function ticketView(env, ctx, id) {
+  const isAdmin = admins(env).has(String(ctx.uid));
+  const t = await env.DB.prepare("SELECT * FROM bot_tickets WHERE id=?").bind(id).first();
+  if (!t || (!isAdmin && t.telegram_id !== ctx.uid)) return show(env, ctx, "تیکت پیدا نشد.", [HOME]);
+  const { results } = await env.DB.prepare("SELECT from_admin,text FROM bot_ticket_msgs WHERE ticket_id=? ORDER BY id DESC LIMIT 8").bind(id).all();
+  const chat = results.reverse().map(m => `${m.from_admin ? "🛡 پشتیبانی" : "👤 کاربر"}: ${m.text.slice(0, 350)}`).join("\n\n");
+  const rows = [[btn("✍️ پاسخ", `t:reply:${id}`), t.status === "closed" ? btn("✅ بازگشایی", `t:open:${id}`) : btn("❌ بستن تیکت", `t:close:${id}`)]];
+  if (isAdmin) rows.push([btn("👤 کاربر", `a:user:${t.telegram_id}`), btn("⬅️ تیکت‌ها", "a:tickets:open")]);
+  else rows.push([btn("⬅️ تیکت‌های من", "t:mine")]);
+  return show(env, ctx, `🎫 تیکت #${id} | ${CATS[t.category]}\n${TSTAT[t.status]}\n\n${chat}`, [...rows, HOME]);
+}
+
+// Handles a message the bot is waiting for. Returns false when nothing is pending.
+async function pending(env, ctx, text) {
+  const ask = await meta(env.DB, "ask:" + ctx.uid);
+  const m = ask.match(/^(tnew|treply|amsg|bcast):?(\w*)$/);
+  if (!m || !text || text.startsWith("/")) return false;
+  const [, kind, arg] = m, db = env.DB, now = Date.now(), isAdmin = admins(env).has(String(ctx.uid));
+  await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
+  if (kind === "tnew") {
+    const r = await db.prepare("INSERT INTO bot_tickets(telegram_id,category,status,created_at,updated_at) VALUES(?,?,'open',?,?)").bind(ctx.uid, arg, now, now).run();
+    const id = r.meta.last_row_id;
+    await db.prepare("INSERT INTO bot_ticket_msgs(ticket_id,from_admin,text,created_at) VALUES(?,0,?,?)").bind(id, text, now).run();
+    for (const a of admins(env)) await safe(send(env, Number(a), `🎫 تیکت جدید #${id} | ${CATS[arg]}\n\n${text.slice(0, 500)}`, [[btn("📂 باز کردن تیکت", `t:view:${id}`)]]));
+    await send(env, ctx.uid, `✅ تیکت #${id} ثبت شد.`, [[btn("📂 مشاهده", `t:view:${id}`)], HOME]);
+  } else if (kind === "treply") {
+    const t = await db.prepare("SELECT * FROM bot_tickets WHERE id=?").bind(Number(arg)).first();
+    if (!t || (!isAdmin && t.telegram_id !== ctx.uid)) return false;
+    const staff = isAdmin && t.telegram_id !== ctx.uid;
+    await db.prepare("INSERT INTO bot_ticket_msgs(ticket_id,from_admin,text,created_at) VALUES(?,?,?,?)").bind(t.id, staff ? 1 : 0, text, now).run();
+    await db.prepare("UPDATE bot_tickets SET status=?,updated_at=? WHERE id=?").bind(staff ? "answered" : "open", now, t.id).run();
+    for (const to of staff ? [t.telegram_id] : [...admins(env)].map(Number)) await safe(send(env, to, `💬 پاسخ جدید در تیکت #${t.id}:\n${text.slice(0, 500)}`, [[btn("📂 باز کردن", `t:view:${t.id}`)]]));
+    await send(env, ctx.uid, "✅ ارسال شد.", [[btn("📂 تیکت", `t:view:${t.id}`)], HOME]);
+  } else if (isAdmin && kind === "amsg") {
+    const ok = await safe(send(env, Number(arg), `📩 پیام مدیریت NEXORA:\n${text}`));
+    await send(env, ctx.uid, ok ? "✅ ارسال شد." : "ارسال نشد.", [BACK]);
+  } else if (isAdmin && kind === "bcast") {
+    await setMeta(db, "bcast", text);
+    await send(env, ctx.uid, `پیش‌نمایش:\n\n${text}`, [[btn("✅ ارسال به همه", "a:send"), btn("❌ لغو", "adm")]]);
+  }
+  return true;
+}
+
+async function proCallback(env, ctx, data) {
+  const db = env.DB, now = Date.now(), isAdmin = admins(env).has(String(ctx.uid));
+  const [area, act, arg, extra] = data.split(":");
+  await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
+  if (area === "settings") {
+    if (act && THEMES[act]) await setMeta(db, "style:" + ctx.uid, act);
+    return show(env, ctx, "🎨 رنگ دکمه‌ها را انتخاب کن:", [...pairs(Object.entries(THEMES).map(([k, v]) => btn(v, `settings:${k}`))), HOME]);
+  }
+  if (area === "help") {
+    const keys = Object.keys(HELP);
+    if (!act) return show(env, ctx, "📚 مرکز راهنما", [...pairs(keys.map((k, i) => btn(`📘 ${k}`, `help:${i}`))), HOME]);
+    const list = HELP[keys[act]];
+    if (arg === undefined) return show(env, ctx, `📘 ${keys[act]}`, [...list.map((q, i) => [btn(q[0], `help:${act}:${i}`)]), [btn("⬅️ راهنما", "help")], HOME]);
+    return show(env, ctx, `❓ ${list[arg][0]}\n\n${list[arg][1]}`, [[btn("⬅️ بازگشت", `help:${act}`), btn("🎫 تیکت", "support")], HOME]);
+  }
+  if (area === "t") {
+    if (act === "new" && CATS[arg]) {
+      await setMeta(db, "ask:" + ctx.uid, "tnew:" + arg);
+      return show(env, ctx, `${CATS[arg]}\n\n✍️ مشکل یا پیامت را در یک پیام بنویس.`, [[btn("❌ انصراف", "support")]]);
+    }
+    if (act === "mine") {
+      const { results } = await db.prepare("SELECT id,category,status FROM bot_tickets WHERE telegram_id=? ORDER BY id DESC LIMIT 15").bind(ctx.uid).all();
+      return show(env, ctx, results.length ? "📂 تیکت‌های من" : "هنوز تیکتی نداری.", [...results.map(t => [btn(`#${t.id} ${CATS[t.category]} | ${TSTAT[t.status]}`, `t:view:${t.id}`)]), [btn("⬅️ پشتیبانی", "support")], HOME]);
+    }
+    const t = await db.prepare("SELECT telegram_id FROM bot_tickets WHERE id=?").bind(Number(arg)).first();
+    if (!t || (!isAdmin && t.telegram_id !== ctx.uid)) return show(env, ctx, "تیکت پیدا نشد.", [HOME]);
+    if (act === "reply") {
+      await setMeta(db, "ask:" + ctx.uid, "treply:" + arg);
+      return show(env, ctx, `✍️ پاسخ تیکت #${arg} را بنویس.`, [[btn("❌ انصراف", `t:view:${arg}`)]]);
+    }
+    if (act === "close" || act === "open") await db.prepare("UPDATE bot_tickets SET status=?,updated_at=? WHERE id=?").bind(act === "close" ? "closed" : "open", now, Number(arg)).run();
+    return ticketView(env, ctx, Number(arg));
+  }
+  if (!isAdmin) return;
+  if (act === "tickets") {
+    const { results } = await db.prepare("SELECT id,category,status FROM bot_tickets WHERE status=? ORDER BY updated_at DESC LIMIT 20").bind(arg).all();
+    return show(env, ctx, `🎫 تیکت‌ها: ${TSTAT[arg]} (${fa(results.length)})`, [Object.entries(TSTAT).map(([k, v]) => btn(v, `a:tickets:${k}`)), ...results.map(t => [btn(`#${t.id} ${CATS[t.category]}`, `t:view:${t.id}`)]), [BACK[0]]]);
+  }
+  if (act === "users") {
+    const page = Number(arg) || 0;
+    const { results } = await db.prepare("SELECT telegram_id,first_name FROM bot_users ORDER BY last_seen DESC LIMIT 11 OFFSET ?").bind(page * 10).all();
+    const nav = [page ? btn("◀️ قبلی", `a:users:${page - 1}`) : null, results.length > 10 ? btn("بعدی ▶️", `a:users:${page + 1}`) : null].filter(Boolean);
+    return show(env, ctx, "👥 کاربران", [...pairs(results.slice(0, 10).map(u => btn(`👤 ${u.first_name || u.telegram_id}`, `a:user:${u.telegram_id}`))), ...(nav.length ? [nav] : []), BACK]);
+  }
+  const uid = Number(arg);
+  if (act === "gift") await gift(env, { uid: ctx.uid }, uid, Number(extra));
+  if (act === "cancel") await db.prepare("UPDATE bot_subscriptions SET status='cancelled' WHERE telegram_id=?").bind(uid).run();
+  if (act === "wipe") {
+    await db.prepare("DELETE FROM bot_app_links WHERE telegram_id=?").bind(uid).run();
+    await db.prepare("DELETE FROM bot_activation WHERE telegram_id=?").bind(uid).run();
+  }
+  if (act === "msg") {
+    await setMeta(db, "ask:" + ctx.uid, "amsg:" + uid);
+    return show(env, ctx, "📩 متن پیام را بنویس.", [BACK]);
+  }
+  if (act === "bcast") {
+    await setMeta(db, "ask:" + ctx.uid, "bcast");
+    return show(env, ctx, "📢 متن پیام همگانی را بنویس.", [BACK]);
+  }
+  if (act === "send") {
+    const text = await meta(db, "bcast");
+    await db.prepare("DELETE FROM bot_meta WHERE k='bcast'").run();
+    if (!text) return show(env, ctx, "پیامی برای ارسال نیست.", [BACK]);
+    const { results } = await db.prepare("SELECT telegram_id FROM bot_users ORDER BY last_seen DESC LIMIT 40").all();
+    let n = 0;
+    for (const u of results) if (await safe(send(env, u.telegram_id, `📢 NEXORA\n\n${text}`, [HOME]))) n++;
+    return show(env, ctx, `ارسال شد به ${fa(n)} کاربر (حداکثر ۴۰ کاربر اخیر).`, [BACK]);
+  }
+  const u = await db.prepare("SELECT * FROM bot_users WHERE telegram_id=?").bind(uid).first();
+  if (!u) return show(env, ctx, "کاربر پیدا نشد.", [BACK]);
+  const sub = await activeSub(db, uid, now);
+  const dev = await db.prepare("SELECT COUNT(*) n FROM bot_app_links WHERE telegram_id=?").bind(uid).first();
+  return show(env, ctx, `👤 ${u.first_name}\n🆔 ${uid}\n@${u.username || "-"}\n💎 ${sub ? "تا " + day(sub.expires_at) : "بدون اشتراک"}\n📱 دستگاه: ${fa(dev.n)}`, [
+    [1, 7, 30, 90].map(d => btn(`🎁 ${d} روز`, `a:gift:${uid}:${d}`)),
+    [btn("❌ لغو اشتراک", `a:cancel:${uid}`), btn("🗑 حذف دستگاه‌ها", `a:wipe:${uid}`)],
+    [btn("📩 پیام", `a:msg:${uid}`), btn("👥 کاربران", "a:users:0")], BACK
+  ]);
 }
 
 async function activeSub(db, uid, now) {
@@ -226,6 +375,7 @@ async function home(env, ctx) {
       [btn("🛒 فروشگاه", "plans"), btn("💎 اشتراک من", "mysub")],
       [btn("🔑 کد فعال‌سازی", "code"), btn("🧾 سفارش‌ها", "orders")],
       [btn("📱 دستگاه‌های من", "devices"), btn("🎫 پشتیبانی", "support")],
+      [btn("📚 راهنما", "help"), btn("🎨 رنگ دکمه‌ها", "settings")],
       ...(admins(env).has(String(ctx.uid)) ? [[btn("👑 پنل مدیریت", "adm")]] : [])
     ]);
 }
@@ -246,6 +396,11 @@ async function devices(env, ctx) {
   const { results } = await env.DB.prepare("SELECT rowid AS n,install_id,last_seen FROM bot_app_links WHERE telegram_id=? ORDER BY created_at").bind(ctx.uid).all();
   return show(env, ctx, "📱 دستگاه‌های من\n\n" + (results.map(d => `• ${d.install_id.slice(0, 6)} | آخرین فعالیت: ${day(d.last_seen)}`).join("\n") || "دستگاهی متصل نیست."),
     [...results.map(d => [btn(`❌ حذف ${d.install_id.slice(0, 6)}`, `deldev:${d.n}`)]), [btn("🚫 ابطال کد ۱۵ کاراکتری", "revoke")], HOME]);
+}
+
+async function supportMenu(env, ctx) {
+  await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
+  return show(env, ctx, "🎫 پشتیبانی NEXORA\nموضوع تیکت را انتخاب کن:", [...pairs(Object.entries(CATS).map(([k, v]) => btn(v, `t:new:${k}`))), [btn("📂 تیکت‌های من", "t:mine"), btn("📚 راهنما", "help")], HOME]);
 }
 
 async function buy(env, ctx, planId) {
@@ -343,7 +498,8 @@ async function adminMenu(env, ctx, data) {
     [btn("🔎 رسیدها", "adm:pending"), btn("📦 پلن‌ها", "adm:plans")],
     [btn("🌐 تنظیم سرور", "adm:setnode"), btn("⛔️ خاموشی سرور", "adm:off")],
     [btn("💳 روش پرداخت", "adm:setpay"), btn("🎁 هدیه اشتراک", "adm:gift")],
-    [btn("🧪 ۷ روز برای خودم", "adm:me")],
+    [btn("🎫 تیکت‌ها", "a:tickets:open"), btn("👥 کاربران", "a:users:0")],
+    [btn("📢 پیام همگانی", "a:bcast"), btn("🧪 ۷ روز برای خودم", "adm:me")],
     HOME
   ]);
 }
@@ -420,17 +576,15 @@ async function handleMessage(env, msg) {
   await env.DB.prepare("INSERT INTO bot_users(telegram_id,username,first_name,created_at,last_seen) VALUES(?,?,?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name,last_seen=excluded.last_seen")
     .bind(uid, msg.from.username || "", ctx.name, now, now).run();
   if (text === "/start store") return plans(env, ctx);
+  if (await pending(env, ctx, text)) return;
+  if (text.startsWith("/")) await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + uid).run();
   if (/^\/start(\s|$)/.test(text)) return home(env, ctx);
   if (/^\/(link|code)(?:@\w+)?$/.test(text)) return issueCode(env, uid);
   if (text === "/plans") return plans(env, ctx);
   if (msg.photo?.length) return receipt(env, ctx, msg.photo[msg.photo.length - 1].file_id);
-  if (text === "/support") return send(env, uid, "🎫 پیامت را بنویس تا برای پشتیبانی ارسال شود.", [HOME]);
+  if (text === "/support") return supportMenu(env, ctx);
   if (admins(env).has(String(uid))) return adminCommand(env, ctx, text);
-  if (text && !text.startsWith("/")) {
-    await env.DB.prepare("INSERT INTO bot_support(telegram_id,message,created_at) VALUES(?,?,?)").bind(uid, text, now).run();
-    for (const a of admins(env)) await safe(send(env, Number(a), `پیام پشتیبانی از ${uid}:\n${text}\n\nپاسخ: /reply ${uid} متن`));
-    return send(env, uid, "✅ پیامت ثبت شد.", [HOME]);
-  }
+  if (text && !text.startsWith("/")) return supportMenu(env, ctx);
   return home(env, ctx);
 }
 
@@ -456,7 +610,8 @@ async function callback(env, q) {
   }
   if (data === "code") return issueCode(env, uid);
   if (data.startsWith("adm") && admins(env).has(String(uid))) return adminMenu(env, ctx, data);
-  if (data === "support") return show(env, ctx, "🎫 پیامت را بنویس تا برای پشتیبانی ارسال شود.", [HOME]);
+  if (data === "support") return supportMenu(env, ctx);
+  if (/^(settings|help|t|a)(:|$)/.test(data)) return proCallback(env, ctx, data);
   if (data.startsWith("buy:")) return buy(env, ctx, Number(data.slice(4)));
   const m = data.match(/^(approve|reject):(\d+)$/);
   if (m && admins(env).has(String(uid))) return decide(env, ctx, m[1], Number(m[2]));
