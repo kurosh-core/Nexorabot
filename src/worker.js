@@ -397,6 +397,9 @@ async function adminCommand(env, ctx, text) {
   if ((m = text.match(/^\/(setnode|testers)\s+(\S+)$/))) {
     const [, cmd, v] = m;
     if (cmd === "setnode" ? !/^(trojan|vless|vmess|ss):\/\//.test(v) : !/^\d+(,\d+)*$/.test(v)) return send(env, ctx.uid, "مقدار نادرست است.");
+    if (cmd === "setnode" && /^(vless|trojan):/.test(v) && !/[?&]security=(tls|reality)/.test(v) && !/[?&]encryption=(?!none)/.test(v) && !(v.startsWith("trojan:") && !/security=none/.test(v))) {
+      return send(env, ctx.uid, "❌ این لینک رمزنگاری ندارد و موتور برنامه آن را رد می‌کند. لینک TLS یا REALITY بفرست.");
+    }
     await env.DB.prepare("INSERT INTO bot_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(cmd === "setnode" ? "test_node" : "testers", v).run();
     return send(env, ctx.uid, "ذخیره شد.");
   }
