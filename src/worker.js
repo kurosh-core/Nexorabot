@@ -157,13 +157,14 @@ async function saveBotName(env) {
 }
 
 const meta = async (db, k) => (await db.prepare("SELECT v FROM bot_meta WHERE k=?").bind(k).first())?.v || "";
-const setMeta = (db, k, v) => db.prepare("INSERT INTO bot_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(k, v).run();
+const setMeta = (db, k, v) => (cache.delete(k), db.prepare("INSERT INTO bot_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(k, v).run());
 
 // 15-character activation code. Only its hash is stored; a new one revokes the old one.
 async function issueCode(env, uid, replace = true) {
   const db = env.DB, now = Date.now();
   if (!(await activeSub(db, uid, now))) {
-    return send(env, uid, "⚠️ برای دریافت کد به اشتراک فعال نیاز داری.", [[{ text: "🛒 فروشگاه", callback_data: "plans" }]]);
+    await db.prepare("INSERT INTO bot_subscriptions(telegram_id,order_id,plan_name,starts_at,expires_at,status,created_at) VALUES(?,0,'رایگان',?,?,'active',?)")
+      .bind(uid, now, now + 30 * 86400000, now).run();
   }
   const old = await db.prepare("SELECT created_at FROM bot_activation WHERE telegram_id=?").bind(uid).first();
   if (old && !replace) return;
@@ -185,13 +186,29 @@ async function issueCode(env, uid, replace = true) {
 // ---------- NEXORA PRO: colours, help centre, tickets, admin ----------
 const THEMES = { mix: "🌈 ترکیبی", primary: "🔵 آبی", success: "🟢 سبز", danger: "🔴 قرمز", none: "⚫️ ساده" };
 
+const EN = [["فروشگاه","Store"],["اشتراک من","My plan"],["سرور رایگان","Free server"],["دریافت کد رایگان","Get free code"],["کد فعال‌سازی NEXORA","NEXORA activation code"],["کد فعال‌سازی","Activation code"],["کد جدید","New code"],["روی کد بزن تا کپی شود.","Tap the code to copy."],["برنامه ← تنظیمات ← حساب NEXORA","Enter it in the app."],["دستگاه‌های من","My devices"],["پشتیبانی","Support"],["زمان باقی‌مانده","Time left"],["راهنما","Help"],["رنگ دکمه‌ها","Button colors"],["خانه","Home"],["تیکت‌های من","My tickets"],["موضوع تیکت را انتخاب کن:","Choose a topic:"],["مشکل یا پیامت را در یک پیام بنویس.","Write your message."],["انصراف","Cancel"],["ثبت شد","created"],["تیکت","Ticket"],["مشاهده","View"],["پاسخ","Reply"],["بستن","Close"],["بازگشایی","Reopen"],["اتصال","Connection"],["پرداخت","Payment"],["اشتراک: فعال","Plan: active"],["اشتراک: ندارید","Plan: none"],["انقضا","Expires"],["سلام","Hello"],["ارسال شد","Sent"],["عضو شدم","I joined"],["عضویت در کانال","Join channel"],["برای استفاده از ربات اول در کانال ما عضو شو.","Join our channel first."]];
+const toEn = t => EN.reduce((x, [fa, en]) => x.split(fa).join(en), t);
+const cache = new Map();
+async function cached(env, k) {
+  const c = cache.get(k);
+  if (c && Date.now() - c.at < 5000) return c.v;
+  const v = await meta(env.DB, k);
+  cache.set(k, { v, at: Date.now() });
+  return v;
+}
+
 async function tg(env, method, payload) {
   const rows = payload?.reply_markup?.inline_keyboard;
   if (rows) {
-    const theme = (await meta(env.DB, "style:" + payload.chat_id)) || "mix";
+    const theme = (await cached(env, "style:" + payload.chat_id)) || "mix";
     const auto = t => /^(❌|🗑|⛔|🚫)/u.test(t) ? "danger" : /^(✅|➕|💎|🛒|🎁)/u.test(t) ? "success" : "primary";
     const paint = b => theme === "none" ? b : { ...b, style: theme === "mix" ? auto(b.text) : theme };
     payload = { ...payload, reply_markup: { inline_keyboard: rows.map(r => r.map(paint)) } };
+  }
+  if (payload?.chat_id && !admins(env).has(String(payload.chat_id)) && (await cached(env, "lang:" + payload.chat_id)) === "en") {
+    for (const k of ["text", "caption"]) if (payload[k]) payload = { ...payload, [k]: toEn(payload[k]) };
+    const kbd = payload.reply_markup?.inline_keyboard;
+    if (kbd) payload = { ...payload, reply_markup: { inline_keyboard: kbd.map(r => r.map(b => ({ ...b, text: toEn(b.text) }))) } };
   }
   return tgRaw(env, method, payload);
 }
@@ -395,8 +412,9 @@ async function home(env, ctx) {
   return show(env, ctx,
     `◼️ NEXORA TECHNOLOGIES\nConnect the Future.\n\nسلام ${ctx.name} 👋\n🆔 ${ctx.uid}\n\n${sub}${(await meta(env.DB, "botad")) ? "\n\n📢 " + (await meta(env.DB, "botad")) : ""}`,
     [
-      [btn("🛒 فروشگاه", "plans"), btn("💎 اشتراک من", "mysub")],
-      [btn("🔑 کد فعال‌سازی", "code"), btn("🧾 سفارش‌ها", "orders")],
+      [btn("🎁 دریافت کد رایگان", "code")],
+      [btn("🌍 English / فارسی", "lang")],
+      
       [btn("📱 دستگاه‌های من", "devices"), btn("🎫 پشتیبانی", "support")],
       [btn("⏳ زمان باقی‌مانده", "left")],
       [btn("📚 راهنما", "help"), btn("🎨 رنگ دکمه‌ها", "settings")],
@@ -523,7 +541,7 @@ async function adminMenu(env, ctx, data) {
 🔎 رسید منتظر: ${await n("SELECT COUNT(*) n FROM bot_orders WHERE status='review'")}
 🌐 سرور: ${(await meta(db, "test_node")) ? "🟢 تنظیم شده" : "🔴 تنظیم نشده"}`, [
     [btn("🔎 رسیدها", "adm:pending"), btn("📦 پلن‌ها", "adm:plans")],
-    [btn("🌐 تنظیم سرور", "adm:setnode"), btn("⛔️ خاموشی سرور", "adm:off")],
+    [btn("➕ افزودن / تغییر سرور", "adm:setnode"), btn("⛔️ خاموشی سرور", "adm:off")],
     [btn("💳 روش پرداخت", "adm:setpay"), btn("🎁 هدیه اشتراک", "adm:gift")],
     [btn("🔒 عضویت اجباری", "adm:channel")],
     [btn("📱 تبلیغ برنامه", "adm:ad"), btn("📢 تبلیغ ربات", "adm:botad")],
@@ -595,6 +613,10 @@ async function adminCommand(env, ctx, text) {
   if ((m = text.match(/^\/(channel|ad|botad)\s+([\s\S]{1,600})$/))) {
     const [, key, v] = m;
     if (key === "channel" && v !== "off" && !/^@[A-Za-z]\w{3,}$/.test(v)) return send(env, ctx.uid, "آیدی کانال نادرست است.", [BACK]);
+    if (key === "channel" && v !== "off") {
+      try { await tgRaw(env, "getChatMember", { chat_id: v, user_id: ctx.uid }); }
+      catch { return send(env, ctx.uid, "❌ ربات کانال را نمی‌بیند. اول ربات را در کانال ادمین کن. (مدیر از عضویت اجباری معاف است؛ با حساب دیگر تست کن.)", [BACK]); }
+    }
     if (v === "off") await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind(key).run();
     else await setMeta(env.DB, key, v);
     return send(env, ctx.uid, "✅ ذخیره شد.", [BACK]);
@@ -632,6 +654,11 @@ async function callback(env, q) {
   if (!(await joined(env, uid))) return;
   if (data === "home") return home(env, ctx);
   if (data === "left") return remaining(env, ctx);
+  if (data === "lang") {
+    await setMeta(env.DB, "lang:" + uid, (await meta(env.DB, "lang:" + uid)) === "en" ? "fa" : "en");
+    return home(env, ctx);
+  }
+  if (["plans", "mysub", "orders"].includes(data) || data.startsWith("buy:")) return home(env, ctx);
   if (data === "plans") return plans(env, ctx);
   if (data === "orders") return orders(env, ctx);
   if (data === "devices") return devices(env, ctx);
@@ -658,7 +685,7 @@ async function callback(env, q) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, exec) {
     const u = new URL(request.url);
 
     if (request.method === "GET" && u.pathname === "/health") {
@@ -669,9 +696,11 @@ export default {
 
     if (request.method === "GET" && new URL(request.url).pathname === "/app/ad") {
       await ensureSchema(env.DB);
+      await saveBotName(env);
       const raw = await meta(env.DB, "ad");
       const url = raw.match(/https:\/\/\S+\s*$/)?.[0].trim() || "";
-      return json({ text: raw.replace(url, "").trim(), url });
+      const bot = await meta(env.DB, "bot_username");
+      return json({ text: raw.replace(url, "").trim(), url, bot: bot ? "https://t.me/" + bot : "" });
     }
 
     if (
@@ -705,6 +734,8 @@ export default {
           hasCallback: !!upd.callback_query
         });
 
+        const work = (async () => {
+        try {
         await ensureSchema(env.DB);
         await saveBotName(env);
 
@@ -716,6 +747,10 @@ export default {
         } else if (upd.callback_query?.from?.id) {
           await callback(env, upd.callback_query);
         }
+
+        } catch (e) { console.error("NEXORA UPDATE", e.message); }
+        })();
+        if (exec?.waitUntil) exec.waitUntil(work); else await work;
 
         return json({ ok: true });
 
