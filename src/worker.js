@@ -139,6 +139,7 @@ async function schema(db) {
   sql.push("CREATE TABLE IF NOT EXISTS bot_tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, category TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS bot_ticket_msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, from_admin INTEGER NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)");
   for (const q of sql) await db.prepare(q).run();
+  if (!(await meta(db, "devices_v5"))) { await setMeta(db, "max_devices", "5"); await setMeta(db, "devices_v5", "1"); }
 }
 
 let ready;
@@ -178,7 +179,7 @@ async function issueCode(env, uid, replace = true) {
   await setMeta(db, "testers", [...ids.add(String(uid))].join(","));
   return tg(env, "sendMessage", {
     chat_id: uid, parse_mode: "HTML",
-    text: `🔑 کد فعال‌سازی NEXORA\n\n<code>${code}</code>\n\nروی کد بزن تا کپی شود.\nبرنامه ← تنظیمات ← حساب NEXORA`,
+    text: `🔑 کد فعال‌سازی NEXORA\n\n<code>${code}</code>\n\nروی کد بزن تا کپی شود. (تا ۵ دستگاه)\nبرنامه ← تنظیمات ← حساب NEXORA`,
     reply_markup: kb([[{ text: "🔄 کد جدید", callback_data: "code" }, { text: "🏠 خانه", callback_data: "home" }]])
   });
 }
@@ -186,7 +187,7 @@ async function issueCode(env, uid, replace = true) {
 // ---------- NEXORA PRO: colours, help centre, tickets, admin ----------
 const THEMES = { mix: "🌈 ترکیبی", primary: "🔵 آبی", success: "🟢 سبز", danger: "🔴 قرمز", none: "⚫️ ساده" };
 
-const EN = [["فروشگاه","Store"],["اشتراک من","My plan"],["سرور رایگان","Free server"],["دریافت کد رایگان","Get free code"],["کد فعال‌سازی NEXORA","NEXORA activation code"],["کد فعال‌سازی","Activation code"],["کد جدید","New code"],["روی کد بزن تا کپی شود.","Tap the code to copy."],["برنامه ← تنظیمات ← حساب NEXORA","Enter it in the app."],["دستگاه‌های من","My devices"],["پشتیبانی","Support"],["زمان باقی‌مانده","Time left"],["راهنما","Help"],["رنگ دکمه‌ها","Button colors"],["خانه","Home"],["تیکت‌های من","My tickets"],["موضوع تیکت را انتخاب کن:","Choose a topic:"],["مشکل یا پیامت را در یک پیام بنویس.","Write your message."],["انصراف","Cancel"],["ثبت شد","created"],["تیکت","Ticket"],["مشاهده","View"],["پاسخ","Reply"],["بستن","Close"],["بازگشایی","Reopen"],["اتصال","Connection"],["پرداخت","Payment"],["اشتراک: فعال","Plan: active"],["اشتراک: ندارید","Plan: none"],["انقضا","Expires"],["سلام","Hello"],["ارسال شد","Sent"],["عضو شدم","I joined"],["عضویت در کانال","Join channel"],["برای استفاده از ربات اول در کانال ما عضو شو.","Join our channel first."]];
+const EN = [["فروشگاه","Store"],["اشتراک من","My plan"],["سرور رایگان","Free server"],["دریافت کد رایگان","Get free code"],["کد فعال‌سازی NEXORA","NEXORA activation code"],["کد فعال‌سازی","Activation code"],["کد جدید","New code"],["روی کد بزن تا کپی شود. (تا ۵ دستگاه)","Tap the code to copy. (up to 5 devices)"],["برنامه ← تنظیمات ← حساب NEXORA","Enter it in the app."],["دستگاه‌های من","My devices"],["پشتیبانی","Support"],["زمان باقی‌مانده","Time left"],["راهنما","Help"],["رنگ دکمه‌ها","Button colors"],["خانه","Home"],["تیکت‌های من","My tickets"],["موضوع تیکت را انتخاب کن:","Choose a topic:"],["مشکل یا پیامت را در یک پیام بنویس.","Write your message."],["انصراف","Cancel"],["ثبت شد","created"],["تیکت","Ticket"],["مشاهده","View"],["پاسخ","Reply"],["بستن","Close"],["بازگشایی","Reopen"],["اتصال","Connection"],["پرداخت","Payment"],["اشتراک: فعال","Plan: active"],["اشتراک: ندارید","Plan: none"],["انقضا","Expires"],["سلام","Hello"],["ارسال شد","Sent"],["عضو شدم","I joined"],["عضویت در کانال","Join channel"],["برای استفاده از ربات اول در کانال ما عضو شو.","Join our channel first."]];
 const toEn = t => EN.reduce((x, [fa, en]) => x.split(fa).join(en), t);
 const cache = new Map();
 async function cached(env, k) {
@@ -217,7 +218,6 @@ const pairs = list => list.reduce((a, b, i) => (i % 2 ? a[a.length - 1].push(b) 
 
 const HELP = {
   "شروع": [["NEXORA چیست؟", "سرویس اشتراک و برنامه اتصال NEXORA."], ["چطور شروع کنم؟", "پلن بخر، کد فعال‌سازی بگیر و در برنامه وارد کن."], ["کد را کجا وارد کنم؟", "برنامه ← خانه ← کد فعال‌سازی."], ["نصب برنامه", "فایل APK رسمی را نصب کن."]],
-  "خرید": [["چطور بخرم؟", "فروشگاه ← انتخاب پلن ← پرداخت ← ارسال عکس رسید."], ["تأیید چقدر طول می‌کشد؟", "پس از بررسی مدیر پیام می‌گیری."], ["تمدید", "دوباره خرید کن؛ روزها به اشتراک فعلی اضافه می‌شود."], ["رسید رد شد", "یک تیکت پرداخت بفرست."]],
   "اتصال": [["وصل نمی‌شود", "اینترنت را بررسی کن، برنامه را ببند و دوباره اتصال بزن."], ["سرعت کم است", "از ابزارهای برنامه تست سرعت بگیر و با دیتا و Wi-Fi مقایسه کن."], ["باتری", "در تنظیمات گوشی، محدودیت باتری برنامه را بردار."], ["قطع شدن مداوم", "VPN همیشه‌روشن را فعال کن."]],
   "حساب": [["کد ۱۵ کاراکتری", "کد ورود دستگاه است؛ به کسی نده."], ["کد گم شد", "از منوی خانه کد جدید بگیر؛ کد قبلی باطل می‌شود."], ["حذف دستگاه", "دستگاه‌های من ← حذف."], ["سقف دستگاه", "اگر پر است یکی را حذف کن."]]
 };
@@ -282,11 +282,11 @@ async function joined(env, uid) {
 
 async function remaining(env, ctx) {
   const now = Date.now(), s = await activeSub(env.DB, ctx.uid, now);
-  if (!s) return show(env, ctx, "اشتراک فعالی نداری.", [[btn("🛒 فروشگاه", "plans")], HOME]);
+  if (!s) return show(env, ctx, "اشتراک فعالی نداری.", [[btn("🎁 دریافت کد رایگان", "code")], HOME]);
   const left = s.expires_at - now, total = Math.max(s.expires_at - s.starts_at, left);
   const full = Math.max(1, Math.round(left / total * 10));
   return show(env, ctx, `⏳ باقی‌مانده اشتراک\n\n${"🟩".repeat(full)}${"⬜️".repeat(10 - full)}\n${fa(Math.floor(left / 86400000))} روز و ${fa(Math.floor(left % 86400000 / 3600000))} ساعت\n📅 پایان: ${day(s.expires_at)}\n📊 حجم: اندازه‌گیری نمی‌شود`,
-    [[btn("🔄 به‌روزرسانی", "left"), btn("🛒 تمدید", "plans")], [btn("📱 دستگاه‌ها", "devices"), btn("🧾 سفارش‌ها", "orders")], HOME]);
+    [[btn("🔄 به‌روزرسانی", "left"), btn("📱 دستگاه‌ها", "devices")], HOME]);
 }
 
 async function proCallback(env, ctx, data) {
@@ -442,7 +442,7 @@ async function devices(env, ctx) {
 
 async function supportMenu(env, ctx) {
   await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
-  return show(env, ctx, "🎫 پشتیبانی NEXORA\nموضوع تیکت را انتخاب کن:", [...pairs(Object.entries(CATS).map(([k, v]) => btn(v, `t:new:${k}`))), [btn("📂 تیکت‌های من", "t:mine"), btn("📚 راهنما", "help")], HOME]);
+  return show(env, ctx, "🎫 پشتیبانی NEXORA\nموضوع تیکت را انتخاب کن:", [...pairs(Object.entries(CATS).filter(([k]) => k !== "pay").map(([k, v]) => btn(v, `t:new:${k}`))), [btn("📂 تیکت‌های من", "t:mine"), btn("📚 راهنما", "help")], HOME]);
 }
 
 async function buy(env, ctx, planId) {
@@ -518,6 +518,10 @@ async function adminMenu(env, ctx, data) {
   const db = env.DB, now = Date.now();
   await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
   const key = data.slice(4);
+  if (key === "delad" || key === "delbotad") {
+    await db.prepare("DELETE FROM bot_meta WHERE k=?").bind(key.slice(3)).run();
+    return show(env, ctx, "✅ تبلیغ حذف شد.", [BACK]);
+  }
   if (ASK[key]) {
     await setMeta(db, "ask:" + ctx.uid, key);
     return show(env, ctx, ASK[key], [BACK]);
@@ -538,11 +542,10 @@ async function adminMenu(env, ctx, data) {
 
 👥 کاربران: ${await n("SELECT COUNT(*) n FROM bot_users")}
 💎 اشتراک فعال: ${await n("SELECT COUNT(DISTINCT telegram_id) n FROM bot_subscriptions WHERE status='active' AND expires_at>?", now)}
-🔎 رسید منتظر: ${await n("SELECT COUNT(*) n FROM bot_orders WHERE status='review'")}
 🌐 سرور: ${(await meta(db, "test_node")) ? "🟢 تنظیم شده" : "🔴 تنظیم نشده"}`, [
-    [btn("🔎 رسیدها", "adm:pending"), btn("📦 پلن‌ها", "adm:plans")],
     [btn("➕ افزودن / تغییر سرور", "adm:setnode"), btn("⛔️ خاموشی سرور", "adm:off")],
-    [btn("💳 روش پرداخت", "adm:setpay"), btn("🎁 هدیه اشتراک", "adm:gift")],
+    [btn("🎁 هدیه اشتراک", "adm:gift")],
+    [btn("🗑 حذف تبلیغ برنامه", "adm:delad"), btn("🗑 حذف تبلیغ ربات", "adm:delbotad")],
     [btn("🔒 عضویت اجباری", "adm:channel")],
     [btn("📱 تبلیغ برنامه", "adm:ad"), btn("📢 تبلیغ ربات", "adm:botad")],
     [btn("🎫 تیکت‌ها", "a:tickets:open"), btn("👥 کاربران", "a:users:0")],
