@@ -57,6 +57,8 @@ async function send(env, chat_id, text, rows) {
 }
 
 async function schema(db) {
+  const done = await db.prepare("SELECT v FROM bot_meta WHERE k='schema_v'").first().catch(() => null);
+  if (done?.v === "3") return;
   const sql = [
     `CREATE TABLE IF NOT EXISTS bot_users(
       telegram_id INTEGER PRIMARY KEY,
@@ -140,6 +142,8 @@ async function schema(db) {
     "CREATE TABLE IF NOT EXISTS bot_ticket_msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, from_admin INTEGER NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)");
   for (const q of sql) await db.prepare(q).run();
   if (!(await meta(db, "devices_v5"))) { await setMeta(db, "max_devices", "5"); await setMeta(db, "devices_v5", "1"); }
+  await db.prepare("CREATE TABLE IF NOT EXISTS bot_servers (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT NOT NULL UNIQUE, operator TEXT NOT NULL, created_at INTEGER NOT NULL)").run();
+  await setMeta(db, "schema_v", "3");
 }
 
 let ready;
@@ -239,7 +243,7 @@ async function ticketView(env, ctx, id) {
 // Handles a message the bot is waiting for. Returns false when nothing is pending.
 async function pending(env, ctx, text) {
   const ask = await meta(env.DB, "ask:" + ctx.uid);
-  const m = ask.match(/^(tnew|treply|amsg|bcast):?(\w*)$/);
+  const m = ask.match(/^(tnew|treply|amsg|bcast|srv):?(\w*)$/);
   if (!m || !text || text.startsWith("/")) return false;
   const [, kind, arg] = m, db = env.DB, now = Date.now(), isAdmin = admins(env).has(String(ctx.uid));
   await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
@@ -257,6 +261,8 @@ async function pending(env, ctx, text) {
     await db.prepare("UPDATE bot_tickets SET status=?,updated_at=? WHERE id=?").bind(staff ? "answered" : "open", now, t.id).run();
     for (const to of staff ? [t.telegram_id] : [...admins(env)].map(Number)) await safe(send(env, to, `💬 پاسخ جدید در تیکت #${t.id}:\n${text.slice(0, 500)}`, [[btn("📂 باز کردن", `t:view:${t.id}`)]]));
     await send(env, ctx.uid, "✅ ارسال شد.", [[btn("📂 تیکت", `t:view:${t.id}`)], HOME]);
+  } else if (isAdmin && kind === "srv") {
+    await addServers(env, ctx, arg, text);
   } else if (isAdmin && kind === "amsg") {
     const ok = await safe(send(env, Number(arg), `📩 پیام مدیریت NEXORA:\n${text}`));
     await send(env, ctx.uid, ok ? "✅ ارسال شد." : "ارسال نشد.", [BACK]);
@@ -268,13 +274,15 @@ async function pending(env, ctx, text) {
 }
 
 // Forced channel membership. The bot must be an admin of the channel.
+const memberUntil = new Map();
 async function joined(env, uid) {
+  if (memberUntil.get(uid) > Date.now()) return true;
   const ch = (await meta(env.DB, "channel")) || "@NEXORAConnect1";
   if (ch === "off" || admins(env).has(String(uid))) return true;
   try {
     const m = await tgRaw(env, "getChatMember", { chat_id: ch, user_id: uid });
     const status = (m?.result || m)?.status;
-    if (status !== "left" && status !== "kicked") return true;
+    if (status !== "left" && status !== "kicked") { memberUntil.set(uid, Date.now() + 60000); return true; }
   } catch (e) { console.error("NEXORA JOIN", e.message); return true; }
   await send(env, uid, "🔒 برای استفاده از ربات اول در کانال ما عضو شو.", [[{ text: "📣 عضویت در کانال", url: "https://t.me/" + ch.slice(1) }], [btn("✅ عضو شدم", "home")]]);
   return false;
@@ -287,6 +295,47 @@ async function remaining(env, ctx) {
   const full = Math.max(1, Math.round(left / total * 10));
   return show(env, ctx, `⏳ باقی‌مانده اشتراک\n\n${"🟩".repeat(full)}${"⬜️".repeat(10 - full)}\n${fa(Math.floor(left / 86400000))} روز و ${fa(Math.floor(left % 86400000 / 3600000))} ساعت\n📅 پایان: ${day(s.expires_at)}\n📊 حجم: اندازه‌گیری نمی‌شود`,
     [[btn("🔄 به‌روزرسانی", "left"), btn("📱 دستگاه‌ها", "devices")], HOME]);
+}
+
+const OPS = { mci: "📶 همراه اول", mtn: "📶 ایرانسل", rtl: "📶 رایتل", wifi: "🏠 وای‌فای / سایر" };
+const SERVER_GROUPS = { ...OPS, all: "🌍 همه اوپراتورها", admin: "👑 مخصوص ادمین‌ها" };
+
+const askOperator = (env, ctx) => show(env, ctx, "📡 اینترنت شما کدام است؟", [...pairs(Object.entries(OPS).map(([k, v]) => btn(v, `op:${k}`))), HOME]);
+
+async function serverMenu(env, ctx, data) {
+  const db = env.DB, [, act, arg] = data.split(":");
+  await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
+  await setMeta(db, "admins", [...admins(env)].join(","));
+  if (act === "add" && SERVER_GROUPS[arg]) {
+    await setMeta(db, "ask:" + ctx.uid, "srv:" + arg);
+    return show(env, ctx, `${SERVER_GROUPS[arg]}\n\nلینک سرور را بفرست. برای چند سرور، هر کدام در یک خط.`, [[btn("❌ انصراف", "srv")]]);
+  }
+  if (act === "del") await db.prepare("DELETE FROM bot_servers WHERE id=?").bind(Number(arg)).run();
+  const { results } = await db.prepare("SELECT id,link,operator FROM bot_servers ORDER BY operator,id LIMIT 60").all();
+  const host = l => l.match(/@([^?#/]+)/)?.[1]?.slice(0, 28) || l.slice(0, 10);
+  return show(env, ctx, `🖥 سرورها (${fa(results.length)})\nبرای افزودن، گروه را انتخاب کن. برای حذف روی 🗑 بزن.`, [
+    ...pairs(Object.entries(SERVER_GROUPS).map(([k, v]) => btn("➕ " + v, `srv:add:${k}`))),
+    ...results.map(r => [btn(`🗑 ${SERVER_GROUPS[r.operator]} | ${host(r.link)}`, `srv:del:${r.id}`)]), BACK]);
+}
+
+async function addServers(env, ctx, group, text) {
+  let ok = 0, bad = 0;
+  for (const link of text.split(/\s+/).filter(Boolean)) {
+    const plain = /^vless:/.test(link) ? !/[?&]security=(tls|reality)/.test(link) && !/[?&]encryption=(?!none)/.test(link) : /^trojan:/.test(link) && /security=none/.test(link);
+    if (!/^(trojan|vless|vmess|ss):\/\//.test(link) || plain) { bad++; continue; }
+    await env.DB.prepare("INSERT INTO bot_servers(link,operator,created_at) VALUES(?,?,?) ON CONFLICT(link) DO UPDATE SET operator=excluded.operator").bind(link, group, Date.now()).run();
+    ok++;
+  }
+  return send(env, ctx.uid, `✅ اضافه شد: ${fa(ok)}\n❌ رد شد (نامعتبر یا بدون رمزنگاری): ${fa(bad)}`, [[btn("🖥 سرورها", "srv")], BACK]);
+}
+
+async function health(env, ctx) {
+  const start = Date.now();
+  await env.DB.prepare("SELECT 1 AS ok").first();
+  const dbMs = Date.now() - start;
+  const r = await tgRaw(env, "getWebhookInfo", {});
+  const info = r?.result || r || {};
+  return show(env, ctx, `🩺 وضعیت ربات\nدیتابیس: ${dbMs} ms\nپیام‌های در صف: ${info.pending_update_count ?? "-"}\nآخرین خطا: ${info.last_error_message || "ندارد"}${info.last_error_date ? "\n" + new Date(info.last_error_date * 1000).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) : ""}`, [[btn("🔄 دوباره", "srv:health")], BACK]);
 }
 
 async function proCallback(env, ctx, data) {
@@ -543,7 +592,7 @@ async function adminMenu(env, ctx, data) {
 👥 کاربران: ${await n("SELECT COUNT(*) n FROM bot_users")}
 💎 اشتراک فعال: ${await n("SELECT COUNT(DISTINCT telegram_id) n FROM bot_subscriptions WHERE status='active' AND expires_at>?", now)}
 🌐 سرور: ${(await meta(db, "test_node")) ? "🟢 تنظیم شده" : "🔴 تنظیم نشده"}`, [
-    [btn("➕ افزودن / تغییر سرور", "adm:setnode"), btn("⛔️ خاموشی سرور", "adm:off")],
+    [btn("🖥 سرورها", "srv"), btn("🩺 وضعیت ربات", "srv:health")],
     [btn("🎁 هدیه اشتراک", "adm:gift")],
     [btn("🗑 حذف تبلیغ برنامه", "adm:delad"), btn("🗑 حذف تبلیغ ربات", "adm:delbotad")],
     [btn("🔒 عضویت اجباری", "adm:channel")],
@@ -641,7 +690,7 @@ async function handleMessage(env, msg) {
   if (await pending(env, ctx, text)) return;
   if (text.startsWith("/")) await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + uid).run();
   if (/^\/start(\s|$)/.test(text)) return home(env, ctx);
-  if (/^\/(link|code)(?:@\w+)?$/.test(text)) return issueCode(env, uid);
+  if (/^\/(link|code)(?:@\w+)?$/.test(text)) return askOperator(env, { uid });
   if (text === "/plans") return plans(env, ctx);
   if (msg.photo?.length) return receipt(env, ctx, msg.photo[msg.photo.length - 1].file_id);
   if (text === "/support") return supportMenu(env, ctx);
@@ -677,7 +726,13 @@ async function callback(env, q) {
     const s = await activeSub(env.DB, uid, Date.now());
     return show(env, ctx, s ? `💎 ${s.plan_name}\n📅 انقضا: ${day(s.expires_at)}` : "اشتراک فعالی نداری.", [[btn("🛒 خرید / تمدید", "plans")], HOME]);
   }
-  if (data === "code") return issueCode(env, uid);
+  if (data === "code") return askOperator(env, ctx);
+  if (data.startsWith("op:") && OPS[data.slice(3)]) {
+    await setMeta(env.DB, "op:" + uid, data.slice(3));
+    await setMeta(env.DB, "admins", [...admins(env)].join(","));
+    return issueCode(env, uid);
+  }
+  if (/^srv(:|$)/.test(data) && admins(env).has(String(uid))) return data === "srv:health" ? health(env, ctx) : serverMenu(env, ctx, data);
   if (data.startsWith("adm") && admins(env).has(String(uid))) return adminMenu(env, ctx, data);
   if (data === "support") return supportMenu(env, ctx);
   if (/^(settings|help|t|a)(:|$)/.test(data)) return proCallback(env, ctx, data);
