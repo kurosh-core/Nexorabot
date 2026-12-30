@@ -269,8 +269,8 @@ async function pending(env, ctx, text) {
 
 // Forced channel membership. The bot must be an admin of the channel.
 async function joined(env, uid) {
-  const ch = await meta(env.DB, "channel");
-  if (!ch || admins(env).has(String(uid))) return true;
+  const ch = (await meta(env.DB, "channel")) || "@NEXORAConnect1";
+  if (ch === "off" || admins(env).has(String(uid))) return true;
   try {
     const m = await tgRaw(env, "getChatMember", { chat_id: ch, user_id: uid });
     const status = (m?.result || m)?.status;
@@ -617,7 +617,7 @@ async function adminCommand(env, ctx, text) {
       try { await tgRaw(env, "getChatMember", { chat_id: v, user_id: ctx.uid }); }
       catch { return send(env, ctx.uid, "❌ ربات کانال را نمی‌بیند. اول ربات را در کانال ادمین کن. (مدیر از عضویت اجباری معاف است؛ با حساب دیگر تست کن.)", [BACK]); }
     }
-    if (v === "off") await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind(key).run();
+    if (v === "off" && key !== "channel") await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind(key).run();
     else await setMeta(env.DB, key, v);
     return send(env, ctx.uid, "✅ ذخیره شد.", [BACK]);
   }
@@ -692,6 +692,20 @@ export default {
       let database = false;
       try { database = !!(await env.DB.prepare("SELECT 1 AS ok").first()); } catch {}
       return json({ ok: database, service: "nexora-bot", database }, database ? 200 : 503);
+    }
+
+    // Is the Telegram account of this app device still in the channel?
+    if (request.method === "GET" && new URL(request.url).pathname === "/app/member") {
+      try {
+        await ensureSchema(env.DB);
+        const token = (request.headers.get("authorization") || "").replace(/^Bearer /, "");
+        const link = await env.DB.prepare("SELECT telegram_id FROM bot_app_links WHERE token_hash=?").bind(await sha(token)).first();
+        const ch = (await meta(env.DB, "channel")) || "@NEXORAConnect1";
+        if (!link || ch === "off" || admins(env).has(String(link.telegram_id))) return json({ member: true });
+        const m = await tgRaw(env, "getChatMember", { chat_id: ch, user_id: Number(link.telegram_id) });
+        const status = (m?.result || m)?.status;
+        return json({ member: status !== "left" && status !== "kicked", url: "https://t.me/" + ch.slice(1) });
+      } catch (e) { console.error("NEXORA MEMBER", e.message); return json({ member: true }); }
     }
 
     if (request.method === "GET" && new URL(request.url).pathname === "/app/ad") {
