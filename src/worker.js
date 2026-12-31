@@ -243,7 +243,7 @@ async function ticketView(env, ctx, id) {
 // Handles a message the bot is waiting for. Returns false when nothing is pending.
 async function pending(env, ctx, text) {
   const ask = await meta(env.DB, "ask:" + ctx.uid);
-  const m = ask.match(/^(tnew|treply|amsg|bcast|srv):?(\w*)$/);
+  const m = ask.match(/^(tnew|treply|amsg|bcast|srv|banid):?(\w*)$/);
   if (!m || !text || text.startsWith("/")) return false;
   const [, kind, arg] = m, db = env.DB, now = Date.now(), isAdmin = admins(env).has(String(ctx.uid));
   await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
@@ -261,6 +261,9 @@ async function pending(env, ctx, text) {
     await db.prepare("UPDATE bot_tickets SET status=?,updated_at=? WHERE id=?").bind(staff ? "answered" : "open", now, t.id).run();
     for (const to of staff ? [t.telegram_id] : [...admins(env)].map(Number)) await safe(send(env, to, `💬 پاسخ جدید در تیکت #${t.id}:\n${text.slice(0, 500)}`, [[btn("📂 باز کردن", `t:view:${t.id}`)]]));
     await send(env, ctx.uid, "✅ ارسال شد.", [[btn("📂 تیکت", `t:view:${t.id}`)], HOME]);
+  } else if (isAdmin && kind === "banid") {
+    const ok = /^\d{3,15}$/.test(text) && (await setBan(env, Number(text), true));
+    await send(env, ctx.uid, ok ? "✅ بن شد." : "شناسه نادرست است (مدیر بن نمی‌شود).", [[btn("⛔️ بن‌شده‌ها", "a:banned")], BACK]);
   } else if (isAdmin && kind === "srv") {
     await addServers(env, ctx, arg, text);
   } else if (isAdmin && kind === "amsg") {
@@ -282,7 +285,8 @@ async function joined(env, uid) {
   try {
     const m = await tgRaw(env, "getChatMember", { chat_id: ch, user_id: uid });
     const status = (m?.result || m)?.status;
-    if (status !== "left" && status !== "kicked") { memberUntil.set(uid, Date.now() + 60000); return true; }
+    if (status !== "left" && status !== "kicked") { memberUntil.set(uid, Date.now() + 60000); await setAccess(env, uid, true); return true; }
+    await setAccess(env, uid, false);
   } catch (e) { console.error("NEXORA JOIN", e.message); return true; }
   await send(env, uid, "🔒 برای استفاده از ربات اول در کانال ما عضو شو.", [[{ text: "📣 عضویت در کانال", url: "https://t.me/" + ch.slice(1) }], [btn("✅ عضو شدم", "home")]]);
   return false;
@@ -308,24 +312,41 @@ async function serverMenu(env, ctx, data) {
   await setMeta(db, "admins", [...admins(env)].join(","));
   if (act === "add" && SERVER_GROUPS[arg]) {
     await setMeta(db, "ask:" + ctx.uid, "srv:" + arg);
-    return show(env, ctx, `${SERVER_GROUPS[arg]}\n\nلینک سرور را بفرست. برای چند سرور، هر کدام در یک خط.`, [[btn("❌ انصراف", "srv")]]);
+    return show(env, ctx, `${SERVER_GROUPS[arg]}\n\nلینک سرور (هر کدام در یک خط) یا یک لینک ساب https بفرست.\nلینک ساب، سرورهای قبلی همین گروه را جایگزین می‌کند.`, [[btn("❌ انصراف", "srv")]]);
+  }
+  if (act === "sync" && SERVER_GROUPS[arg]) {
+    const url = await meta(db, "sub:" + arg);
+    if (url) return addServers(env, ctx, arg, url);
   }
   if (act === "del") await db.prepare("DELETE FROM bot_servers WHERE id=?").bind(Number(arg)).run();
   const { results } = await db.prepare("SELECT id,link,operator FROM bot_servers ORDER BY operator,id LIMIT 60").all();
+  const subs = (await db.prepare("SELECT k FROM bot_meta WHERE k LIKE 'sub:%'").all()).results;
   const host = l => l.match(/@([^?#/]+)/)?.[1]?.slice(0, 28) || l.slice(0, 10);
   return show(env, ctx, `🖥 سرورها (${fa(results.length)})\nبرای افزودن، گروه را انتخاب کن. برای حذف روی 🗑 بزن.`, [
     ...pairs(Object.entries(SERVER_GROUPS).map(([k, v]) => btn("➕ " + v, `srv:add:${k}`))),
+    ...subs.map(r => [btn(`🔄 به‌روزرسانی ساب: ${SERVER_GROUPS[r.k.slice(4)]}`, `srv:sync:${r.k.slice(4)}`)]),
     ...results.map(r => [btn(`🗑 ${SERVER_GROUPS[r.operator]} | ${host(r.link)}`, `srv:del:${r.id}`)]), BACK]);
 }
 
 async function addServers(env, ctx, group, text) {
   let ok = 0, bad = 0;
-  for (const link of text.split(/\s+/).filter(Boolean)) {
+  let links = text.split(/\s+/).filter(Boolean);
+  const sub = links.length === 1 && /^https?:\/\//.test(links[0]) ? links[0] : "";
+  if (sub) {
+    try { links = await readSub(sub); }
+    catch (e) { return send(env, ctx.uid, "❌ لینک ساب خوانده نشد: " + e.message, [BACK]); }
+    await setMeta(env.DB, "sub:" + group, sub);
+  }
+  const rows = [];
+  for (const link of links) {
     const plain = /^vless:/.test(link) ? !/[?&]security=(tls|reality)/.test(link) && !/[?&]encryption=(?!none)/.test(link) : /^trojan:/.test(link) && /security=none/.test(link);
     if (!/^(trojan|vless|vmess|ss):\/\//.test(link) || plain) { bad++; continue; }
-    await env.DB.prepare("INSERT INTO bot_servers(link,operator,created_at) VALUES(?,?,?) ON CONFLICT(link) DO UPDATE SET operator=excluded.operator").bind(link, group, Date.now()).run();
+    rows.push(env.DB.prepare("INSERT INTO bot_servers(link,operator,created_at) VALUES(?,?,?) ON CONFLICT(link) DO UPDATE SET operator=excluded.operator").bind(link, group, Date.now()));
     ok++;
   }
+  // A subscription replaces the servers of its group.
+  if (sub && ok) rows.unshift(env.DB.prepare("DELETE FROM bot_servers WHERE operator=?").bind(group));
+  if (rows.length) await env.DB.batch(rows);
   return send(env, ctx.uid, `✅ اضافه شد: ${fa(ok)}\n❌ رد شد (نامعتبر یا بدون رمزنگاری): ${fa(bad)}`, [[btn("🖥 سرورها", "srv")], BACK]);
 }
 
@@ -336,6 +357,52 @@ async function health(env, ctx) {
   const r = await tgRaw(env, "getWebhookInfo", {});
   const info = r?.result || r || {};
   return show(env, ctx, `🩺 وضعیت ربات\nدیتابیس: ${dbMs} ms\nپیام‌های در صف: ${info.pending_update_count ?? "-"}\nآخرین خطا: ${info.last_error_message || "ندارد"}${info.last_error_date ? "\n" + new Date(info.last_error_date * 1000).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) : ""}`, [[btn("🔄 دوباره", "srv:health")], BACK]);
+}
+
+const isBanned = async (env, uid) => (await meta(env.DB, "ban:" + uid)) === "1";
+// Leaving the channel suspends the subscription; rejoining restores it. A ban is separate.
+const setAccess = (env, uid, ok) => env.DB.prepare("UPDATE bot_subscriptions SET status=? WHERE telegram_id=? AND status=?")
+  .bind(ok ? "active" : "suspended", Number(uid), ok ? "suspended" : "active").run();
+
+async function setBan(env, uid, ban) {
+  if (admins(env).has(String(uid))) return false;
+  if (ban) await setMeta(env.DB, "ban:" + uid, "1");
+  else await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind("ban:" + uid).run();
+  cache.delete("ban:" + uid);
+  if (ban) await env.DB.prepare("UPDATE bot_subscriptions SET status='banned' WHERE telegram_id=? AND status IN('active','suspended')").bind(Number(uid)).run();
+  else await env.DB.prepare("UPDATE bot_subscriptions SET status='active' WHERE telegram_id=? AND status='banned'").bind(Number(uid)).run();
+  return true;
+}
+
+// Ask Telegram to report channel joins and leaves (the bot must be a channel admin).
+async function watchChannel(env) {
+  if (await meta(env.DB, "hook_members")) return;
+  try {
+    const r = await tgRaw(env, "getWebhookInfo", {});
+    const url = (r?.result || r)?.url;
+    if (!url) return;
+    await tgRaw(env, "setWebhook", { url, secret_token: env.WEBHOOK_SECRET, allowed_updates: ["message", "callback_query", "chat_member"] });
+    await setMeta(env.DB, "hook_members", "1");
+  } catch (e) { console.error("NEXORA HOOK", e.message); }
+}
+
+async function memberChanged(env, change) {
+  const ch = (await meta(env.DB, "channel")) || "@NEXORAConnect1";
+  const uid = change.new_chat_member?.user?.id;
+  if (!uid || ch === "off" || "@" + (change.chat?.username || "").toLowerCase() !== ch.toLowerCase() || admins(env).has(String(uid))) return;
+  const left = ["left", "kicked"].includes(change.new_chat_member.status);
+  memberUntil.delete(uid);
+  await setAccess(env, uid, !left);
+  if (left) await safe(send(env, uid, "⛔️ از کانال خارج شدی و اشتراکت غیرفعال شد. برای فعال شدن دوباره عضو شو.", [[{ text: "📣 عضویت در کانال", url: "https://t.me/" + ch.slice(1) }]]));
+}
+
+// Downloads a subscription link and returns its server links.
+async function readSub(url) {
+  const res = await fetch(url, { headers: { "User-Agent": "v2rayNG" } });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  let body = (await res.text()).trim();
+  if (!body.includes("://")) body = atob(body.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/"));
+  return body.split(/\s+/).filter(l => l.includes("://")).slice(0, 40);
 }
 
 async function proCallback(env, ctx, data) {
@@ -390,6 +457,15 @@ async function proCallback(env, ctx, data) {
     await db.prepare("DELETE FROM bot_app_links WHERE telegram_id=?").bind(uid).run();
     await db.prepare("DELETE FROM bot_activation WHERE telegram_id=?").bind(uid).run();
   }
+  if (act === "ban" || act === "unban") await setBan(env, uid, act === "ban");
+  if (act === "banid") {
+    await setMeta(db, "ask:" + ctx.uid, "banid");
+    return show(env, ctx, "⛔️ شناسه عددی کاربر را بفرست.", [BACK]);
+  }
+  if (act === "banned") {
+    const { results } = await db.prepare("SELECT k FROM bot_meta WHERE k LIKE 'ban:%' LIMIT 40").all();
+    return show(env, ctx, `⛔️ کاربران بن‌شده: ${fa(results.length)}\nبرای رفع بن روی کاربر بزن.`, [...pairs(results.map(r => btn(`✅ ${r.k.slice(4)}`, `a:unban:${r.k.slice(4)}`))), [btn("⛔️ بن با شناسه", "a:banid")], BACK]);
+  }
   if (act === "msg") {
     await setMeta(db, "ask:" + ctx.uid, "amsg:" + uid);
     return show(env, ctx, "📩 متن پیام را بنویس.", [BACK]);
@@ -414,6 +490,7 @@ async function proCallback(env, ctx, data) {
   return show(env, ctx, `👤 ${u.first_name}\n🆔 ${uid}\n@${u.username || "-"}\n💎 ${sub ? "تا " + day(sub.expires_at) : "بدون اشتراک"}\n📱 دستگاه: ${fa(dev.n)}`, [
     [1, 7, 30, 90].map(d => btn(`🎁 ${d} روز`, `a:gift:${uid}:${d}`)),
     [btn("❌ لغو اشتراک", `a:cancel:${uid}`), btn("🗑 حذف دستگاه‌ها", `a:wipe:${uid}`)],
+    [(await isBanned(env, uid)) ? btn("✅ رفع بن", `a:unban:${uid}`) : btn("⛔️ بن کاربر", `a:ban:${uid}`)],
     [btn("📩 پیام", `a:msg:${uid}`), btn("👥 کاربران", "a:users:0")], BACK
   ]);
 }
@@ -593,6 +670,7 @@ async function adminMenu(env, ctx, data) {
 💎 اشتراک فعال: ${await n("SELECT COUNT(DISTINCT telegram_id) n FROM bot_subscriptions WHERE status='active' AND expires_at>?", now)}
 🌐 سرور: ${(await meta(db, "test_node")) ? "🟢 تنظیم شده" : "🔴 تنظیم نشده"}`, [
     [btn("🖥 سرورها", "srv"), btn("🩺 وضعیت ربات", "srv:health")],
+    [btn("⛔️ بن‌شده‌ها", "a:banned")],
     [btn("🎁 هدیه اشتراک", "adm:gift")],
     [btn("🗑 حذف تبلیغ برنامه", "adm:delad"), btn("🗑 حذف تبلیغ ربات", "adm:delbotad")],
     [btn("🔒 عضویت اجباری", "adm:channel")],
@@ -681,6 +759,7 @@ async function adminCommand(env, ctx, text) {
 }
 
 async function handleMessage(env, msg) {
+  if (!admins(env).has(String(msg.from.id)) && (await isBanned(env, msg.from.id))) return send(env, msg.from.id, "⛔️ دسترسی شما مسدود شده است.");
   if (!(await joined(env, msg.from.id))) return;
   const uid = msg.from.id, now = Date.now(), text = (msg.text || "").trim();
   const ctx = { uid, name: msg.from.first_name || "" };
@@ -703,6 +782,7 @@ async function callback(env, q) {
   const uid = q.from.id, data = q.data || "";
   const ctx = { uid, name: q.from.first_name || "", mid: q.message?.text ? q.message.message_id : null };
   await safe(tg(env, "answerCallbackQuery", { callback_query_id: q.id }));
+  if (!admins(env).has(String(uid)) && (await isBanned(env, uid))) return send(env, uid, "⛔️ دسترسی شما مسدود شده است.");
   if (!(await joined(env, uid))) return;
   if (data === "home") return home(env, ctx);
   if (data === "left") return remaining(env, ctx);
@@ -759,10 +839,13 @@ export default {
         const token = (request.headers.get("authorization") || "").replace(/^Bearer /, "");
         const link = await env.DB.prepare("SELECT telegram_id FROM bot_app_links WHERE token_hash=?").bind(await sha(token)).first();
         const ch = (await meta(env.DB, "channel")) || "@NEXORAConnect1";
+        if (link && (await isBanned(env, link.telegram_id))) return json({ member: false });
         if (!link || ch === "off" || admins(env).has(String(link.telegram_id))) return json({ member: true });
         const m = await tgRaw(env, "getChatMember", { chat_id: ch, user_id: Number(link.telegram_id) });
         const status = (m?.result || m)?.status;
-        return json({ member: status !== "left" && status !== "kicked", url: "https://t.me/" + ch.slice(1) });
+        const ok = status !== "left" && status !== "kicked";
+        await setAccess(env, link.telegram_id, ok);
+        return json({ member: ok, url: "https://t.me/" + ch.slice(1) });
       } catch (e) { console.error("NEXORA MEMBER", e.message); return json({ member: true }); }
     }
 
@@ -810,6 +893,8 @@ export default {
         try {
         await ensureSchema(env.DB);
         await saveBotName(env);
+        await watchChannel(env);
+        if (upd.chat_member) return memberChanged(env, upd.chat_member);
 
         if (
           upd.message?.chat?.type === "private" &&
