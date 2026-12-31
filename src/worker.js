@@ -246,7 +246,7 @@ async function pending(env, ctx, text) {
   const m = ask.match(/^(tnew|treply|amsg|bcast|srv|banid|newadmin):?(\w*)$/);
   if (!m || !text || text.startsWith("/")) return false;
   const [, kind, arg] = m, db = env.DB, now = Date.now(), isAdmin = admins(env).has(String(ctx.uid));
-  await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
+  if (kind !== "srv") await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
   if (kind === "tnew") {
     const r = await db.prepare("INSERT INTO bot_tickets(telegram_id,category,status,created_at,updated_at) VALUES(?,?,'open',?,?)").bind(ctx.uid, arg, now, now).run();
     const id = r.meta.last_row_id;
@@ -306,7 +306,7 @@ async function remaining(env, ctx) {
 }
 
 const OPS = { mci: "📶 همراه اول", mtn: "📶 ایرانسل", rtl: "📶 رایتل", wifi: "🏠 وای‌فای / سایر" };
-const SERVER_GROUPS = { ...OPS, all: "🌍 همه اوپراتورها", admin: "👑 مخصوص ادمین‌ها" };
+const SERVER_GROUPS = { ...OPS, all: "🌍 همه اوپراتورها", meli: "🇮🇷 نت ملی", admin: "👑 مخصوص ادمین‌ها" };
 
 const askOperator = (env, ctx) => show(env, ctx, "📡 اینترنت شما کدام است؟", [...pairs(Object.entries(OPS).map(([k, v]) => btn(v, `op:${k}`))), HOME]);
 
@@ -323,13 +323,13 @@ async function serverMenu(env, ctx, data) {
     if (url) return addServers(env, ctx, arg, url);
   }
   if (act === "del") await db.prepare("DELETE FROM bot_servers WHERE id=?").bind(Number(arg)).run();
-  const { results } = await db.prepare("SELECT id,link,operator FROM bot_servers ORDER BY operator,id LIMIT 60").all();
+  const { results } = await db.prepare("SELECT id,link,operator FROM bot_servers ORDER BY operator,id LIMIT 100").all();
   const subs = (await db.prepare("SELECT k FROM bot_meta WHERE k LIKE 'sub:%'").all()).results;
   const host = l => l.match(/@([^?#/]+)/)?.[1]?.slice(0, 28) || l.slice(0, 10);
-  return show(env, ctx, `🖥 سرورها (${fa(results.length)})\nبرای افزودن، گروه را انتخاب کن. برای حذف روی 🗑 بزن.`, [
+  return show(env, ctx, `🖥 سرورها (${fa(results.length)})\n📲 به کاربر عادی: ${fa(results.filter(r => r.operator !== "admin").length)} | به مدیر: ${fa(results.length)}\nبرای افزودن، گروه را انتخاب کن. برای حذف روی 🗑 بزن.`, [
     ...pairs(Object.entries(SERVER_GROUPS).map(([k, v]) => btn("➕ " + v, `srv:add:${k}`))),
     ...subs.map(r => [btn(`🔄 به‌روزرسانی ساب: ${SERVER_GROUPS[r.k.slice(4)]}`, `srv:sync:${r.k.slice(4)}`)]),
-    ...results.map(r => [btn(`🗑 ${SERVER_GROUPS[r.operator]} | ${host(r.link)}`, `srv:del:${r.id}`)]), BACK]);
+    ...results.slice(0, 80).map(r => [btn(`🗑 ${SERVER_GROUPS[r.operator]} | ${host(r.link)}`, `srv:del:${r.id}`)]), BACK]);
 }
 
 async function addServers(env, ctx, group, text) {
@@ -409,7 +409,7 @@ async function readSub(url) {
   if (!res.ok) throw new Error("HTTP " + res.status);
   let body = (await res.text()).trim();
   if (!body.includes("://")) body = atob(body.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/"));
-  return body.split(/\s+/).filter(l => l.includes("://")).slice(0, 40);
+  return body.split(/\s+/).filter(l => l.includes("://")).slice(0, 100);
 }
 
 let extraAdmins = [];
