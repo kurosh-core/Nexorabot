@@ -328,6 +328,7 @@ async function serverMenu(env, ctx, data) {
   const host = l => l.match(/@([^?#/]+)/)?.[1]?.slice(0, 28) || l.slice(0, 10);
   return show(env, ctx, `🖥 سرورها (${fa(results.length)})\n📲 به کاربر عادی: ${fa(results.filter(r => r.operator !== "admin").length)} | به مدیر: ${fa(results.length)}\nبرای افزودن، گروه را انتخاب کن. برای حذف روی 🗑 بزن.`, [
     ...pairs(Object.entries(SERVER_GROUPS).map(([k, v]) => btn("➕ " + v, `srv:add:${k}`))),
+    [btn("📊 وضعیت سرورها", "srv:status"), btn("📣 خبر سرور جدید", "srv:announce")],
     ...subs.map(r => [btn(`🔄 به‌روزرسانی ساب: ${SERVER_GROUPS[r.k.slice(4)]}`, `srv:sync:${r.k.slice(4)}`)]),
     ...results.slice(0, 80).map(r => [btn(`🗑 ${SERVER_GROUPS[r.operator]} | ${host(r.link)}`, `srv:del:${r.id}`)]), BACK]);
 }
@@ -458,6 +459,36 @@ async function adminCodes(env, ctx, data) {
   const { results } = await db.prepare("SELECT telegram_id,created_at FROM bot_activation WHERE telegram_id<0 ORDER BY created_at DESC LIMIT 20").all();
   return show(env, ctx, `👑 کدهای ادمین: ${fa(results.length)}\nبرای ابطال روی کد بزن.`,
     [[btn("➕ ساخت کد ادمین", "vip:new")], ...results.map(r => [btn(`🗑 ساخته ${day(r.created_at)} | ${String(r.telegram_id).slice(-4)}`, `vip:del:${r.telegram_id}`)]), BACK]);
+}
+
+// Puts /start in Telegram's menu button.
+async function setCommands(env) {
+  if (await meta(env.DB, "commands_v1")) return;
+  try {
+    await tgRaw(env, "setMyCommands", { commands: [{ command: "start", description: "🏠 شروع / منوی اصلی" }, { command: "code", description: "🔑 دریافت کد رایگان" }, { command: "support", description: "🎫 پشتیبانی" }] });
+    await tgRaw(env, "setChatMenuButton", { menu_button: { type: "commands" } });
+    await setMeta(env.DB, "commands_v1", "1");
+  } catch (e) { console.error("NEXORA COMMANDS", e.message); }
+}
+
+async function serverStatus(env, ctx, data) {
+  const db = env.DB, page = Number(data.split(":")[2]) || 0;
+  await db.prepare("CREATE TABLE IF NOT EXISTS bot_server_status (link TEXT PRIMARY KEY, ok_at INTEGER, fail_at INTEGER, used_at INTEGER, ms INTEGER)").run();
+  const { results } = await db.prepare("SELECT s.link,s.operator,t.ok_at,t.fail_at,t.used_at,t.ms FROM bot_servers s LEFT JOIN bot_server_status t ON t.link=s.link ORDER BY s.id").all();
+  const when = t => t ? new Date(t).toLocaleString("fa-IR", { timeZone: "Asia/Tehran", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "-";
+  const icon = r => !r.ok_at && !r.fail_at ? "⚪️" : (r.fail_at || 0) > (r.ok_at || 0) ? "🔴" : "🟢";
+  const lines = results.slice(page * 8, page * 8 + 8).map((r, i) => `${icon(r)} ${fa(page * 8 + i + 1)}) ${r.link.match(/@([^?#/]+)/)?.[1]?.slice(0, 32) || r.link.slice(0, 12)}\n${SERVER_GROUPS[r.operator]} | پینگ: ${r.ms ? fa(r.ms) : "-"}\nآخرین اتصال: ${when(r.used_at)} | آخرین قطعی: ${when(r.fail_at)}`);
+  const nav = [page ? btn("◀️ قبلی", `srv:status:${page - 1}`) : null, results.length > page * 8 + 8 ? btn("بعدی ▶️", `srv:status:${page + 1}`) : null].filter(Boolean);
+  const count = c => fa(results.filter(r => icon(r) === c).length);
+  return show(env, ctx, `📊 وضعیت سرورها (گزارش گوشی‌ها)\n🟢 ${count("🟢")}  🔴 ${count("🔴")}  ⚪️ ${count("⚪️")}\n\n${lines.join("\n\n") || "سروری نیست."}`,
+    [...(nav.length ? [nav] : []), [btn("🔄 تازه‌سازی", `srv:status:${page}`), btn("🖥 سرورها", "srv")], BACK]);
+}
+
+async function announceServers(env, ctx) {
+  const { results } = await env.DB.prepare("SELECT telegram_id FROM bot_users ORDER BY last_seen DESC LIMIT 40").all();
+  let n = 0;
+  for (const u of results) if (await safe(send(env, u.telegram_id, "🆕 سرور جدید اضافه شد. برای دریافت آن، برنامه NEXORA را کامل ببند و دوباره باز کن.", [HOME]))) n++;
+  return show(env, ctx, `📣 به ${fa(n)} کاربر اخیر خبر داده شد.`, [[btn("🖥 سرورها", "srv")], BACK]);
 }
 
 async function proCallback(env, ctx, data) {
@@ -870,7 +901,7 @@ async function callback(env, q) {
   }
   if (/^mgr(:|$)/.test(data) && admins(env).has(String(uid))) return adminList(env, ctx, data);
   if (/^vip(:|$)/.test(data) && admins(env).has(String(uid))) return adminCodes(env, ctx, data);
-  if (/^srv(:|$)/.test(data) && admins(env).has(String(uid))) return data === "srv:health" ? health(env, ctx) : serverMenu(env, ctx, data);
+  if (/^srv(:|$)/.test(data) && admins(env).has(String(uid))) return data === "srv:health" ? health(env, ctx) : data.startsWith("srv:status") ? serverStatus(env, ctx, data) : data === "srv:announce" ? announceServers(env, ctx) : serverMenu(env, ctx, data);
   if (data.startsWith("adm") && admins(env).has(String(uid))) return adminMenu(env, ctx, data);
   if (data === "support") return supportMenu(env, ctx);
   if (/^(settings|help|t|a)(:|$)/.test(data)) return proCallback(env, ctx, data);
@@ -953,6 +984,7 @@ export default {
         await ensureSchema(env.DB);
         await saveBotName(env);
         await watchChannel(env);
+        await setCommands(env);
         await loadAdmins(env);
         if (upd.chat_member) return memberChanged(env, upd.chat_member);
 
