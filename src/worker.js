@@ -18,7 +18,7 @@ async function sha(s) {
     .join("");
 }
 
-function admins(env) {
+function owners(env) {
   return new Set(
     (env.ADMIN_IDS || "")
       .split(",")
@@ -243,7 +243,7 @@ async function ticketView(env, ctx, id) {
 // Handles a message the bot is waiting for. Returns false when nothing is pending.
 async function pending(env, ctx, text) {
   const ask = await meta(env.DB, "ask:" + ctx.uid);
-  const m = ask.match(/^(tnew|treply|amsg|bcast|srv|banid):?(\w*)$/);
+  const m = ask.match(/^(tnew|treply|amsg|bcast|srv|banid|newadmin):?(\w*)$/);
   if (!m || !text || text.startsWith("/")) return false;
   const [, kind, arg] = m, db = env.DB, now = Date.now(), isAdmin = admins(env).has(String(ctx.uid));
   await db.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
@@ -264,6 +264,10 @@ async function pending(env, ctx, text) {
   } else if (isAdmin && kind === "banid") {
     const ok = /^\d{3,15}$/.test(text) && (await setBan(env, Number(text), true));
     await send(env, ctx.uid, ok ? "✅ بن شد." : "شناسه نادرست است (مدیر بن نمی‌شود).", [[btn("⛔️ بن‌شده‌ها", "a:banned")], BACK]);
+  } else if (kind === "newadmin" && owners(env).has(String(ctx.uid))) {
+    const ok = /^\d{3,15}$/.test(text);
+    if (ok) await saveAdmins(env, [...new Set([...extraAdmins, text])]);
+    await send(env, ctx.uid, ok ? "✅ مدیر اضافه شد." : "شناسه نادرست است.", [[btn("👮 مدیرها", "mgr")], BACK]);
   } else if (isAdmin && kind === "srv") {
     await addServers(env, ctx, arg, text);
   } else if (isAdmin && kind === "amsg") {
@@ -361,8 +365,11 @@ async function health(env, ctx) {
 
 const isBanned = async (env, uid) => (await meta(env.DB, "ban:" + uid)) === "1";
 // Leaving the channel suspends the subscription; rejoining restores it. A ban is separate.
-const setAccess = (env, uid, ok) => env.DB.prepare("UPDATE bot_subscriptions SET status=? WHERE telegram_id=? AND status=?")
-  .bind(ok ? "active" : "suspended", Number(uid), ok ? "suspended" : "active").run();
+const setAccess = async (env, uid, ok) => {
+  if (ok) return;
+  await env.DB.prepare("DELETE FROM bot_subscriptions WHERE telegram_id=? AND status<>'banned'").bind(Number(uid)).run();
+  await env.DB.prepare("DELETE FROM bot_activation WHERE telegram_id=?").bind(Number(uid)).run();
+};
 
 async function setBan(env, uid, ban) {
   if (admins(env).has(String(uid))) return false;
@@ -393,7 +400,7 @@ async function memberChanged(env, change) {
   const left = ["left", "kicked"].includes(change.new_chat_member.status);
   memberUntil.delete(uid);
   await setAccess(env, uid, !left);
-  if (left) await safe(send(env, uid, "⛔️ از کانال خارج شدی و اشتراکت غیرفعال شد. برای فعال شدن دوباره عضو شو.", [[{ text: "📣 عضویت در کانال", url: "https://t.me/" + ch.slice(1) }]]));
+  if (left) await safe(send(env, uid, "⛔️ از کانال خارج شدی و اشتراکت حذف شد. دوباره عضو شو و کد جدید بگیر.", [[{ text: "📣 عضویت در کانال", url: "https://t.me/" + ch.slice(1) }]]));
 }
 
 // Downloads a subscription link and returns its server links.
@@ -403,6 +410,54 @@ async function readSub(url) {
   let body = (await res.text()).trim();
   if (!body.includes("://")) body = atob(body.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/"));
   return body.split(/\s+/).filter(l => l.includes("://")).slice(0, 40);
+}
+
+let extraAdmins = [];
+const admins = env => new Set([...owners(env), ...extraAdmins]);
+async function loadAdmins(env) {
+  extraAdmins = (await meta(env.DB, "extra_admins")).split(",").filter(Boolean);
+}
+async function saveAdmins(env, list) {
+  await setMeta(env.DB, "extra_admins", list.join(","));
+  extraAdmins = list;
+  await setMeta(env.DB, "admins", [...admins(env)].join(","));
+}
+
+// Only the owners (ADMIN_IDS) may add or remove admins.
+async function adminList(env, ctx, data) {
+  if (!owners(env).has(String(ctx.uid))) return show(env, ctx, "فقط مالک ربات می‌تواند مدیرها را تغییر دهد.", [BACK]);
+  const [, act, arg] = data.split(":");
+  await env.DB.prepare("DELETE FROM bot_meta WHERE k=?").bind("ask:" + ctx.uid).run();
+  if (act === "add") {
+    await setMeta(env.DB, "ask:" + ctx.uid, "newadmin");
+    return show(env, ctx, "➕ شناسه عددی مدیر جدید را بفرست.", [BACK]);
+  }
+  if (act === "del") await saveAdmins(env, extraAdmins.filter(x => x !== arg));
+  return show(env, ctx, `👮 مدیرها\nمالک: ${[...owners(env)].join("، ")}\nبرای حذف روی مدیر بزن.`,
+    [...extraAdmins.map(x => [btn(`🗑 ${x}`, `mgr:del:${x}`)]), [btn("➕ افزودن مدیر", "mgr:add")], BACK]);
+}
+
+// Codes that only ever receive the admin servers. Each is a separate account with a negative id.
+async function adminCodes(env, ctx, data) {
+  const db = env.DB, now = Date.now(), [, act, arg] = data.split(":");
+  if (act === "new") {
+    const id = -now;
+    const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const code = Array.from(crypto.getRandomValues(new Uint8Array(15)), x => abc[x % 32]).join("");
+    await db.batch([
+      db.prepare("INSERT INTO bot_activation(telegram_id,code_hash,created_at) VALUES(?,?,?)").bind(id, await sha(code), now),
+      db.prepare("INSERT INTO bot_subscriptions(telegram_id,order_id,plan_name,starts_at,expires_at,status,created_at) VALUES(?,0,'ادمین',?,?,'active',?)").bind(id, now, now + 365 * 86400000, now)
+    ]);
+    const testers = new Set((await meta(db, "testers")).split(",").filter(Boolean));
+    await setMeta(db, "testers", [...testers.add(String(id))].join(","));
+    return tg(env, "sendMessage", { chat_id: ctx.uid, parse_mode: "HTML", text: `👑 کد ادمین (تا ۵ دستگاه، فقط سرور ادمین)\n\n<code>${code}</code>\n\nفقط همین یک بار نمایش داده می‌شود.`, reply_markup: kb([[btn("👑 کدهای ادمین", "vip")], BACK]) });
+  }
+  if (act === "del" && Number(arg) < 0) {
+    await db.batch(["bot_activation", "bot_subscriptions", "bot_app_links"].map(t => db.prepare(`DELETE FROM ${t} WHERE telegram_id=?`).bind(Number(arg))));
+  }
+  const { results } = await db.prepare("SELECT telegram_id,created_at FROM bot_activation WHERE telegram_id<0 ORDER BY created_at DESC LIMIT 20").all();
+  return show(env, ctx, `👑 کدهای ادمین: ${fa(results.length)}\nبرای ابطال روی کد بزن.`,
+    [[btn("➕ ساخت کد ادمین", "vip:new")], ...results.map(r => [btn(`🗑 ساخته ${day(r.created_at)} | ${String(r.telegram_id).slice(-4)}`, `vip:del:${r.telegram_id}`)]), BACK]);
 }
 
 async function proCallback(env, ctx, data) {
@@ -670,7 +725,8 @@ async function adminMenu(env, ctx, data) {
 💎 اشتراک فعال: ${await n("SELECT COUNT(DISTINCT telegram_id) n FROM bot_subscriptions WHERE status='active' AND expires_at>?", now)}
 🌐 سرور: ${(await meta(db, "test_node")) ? "🟢 تنظیم شده" : "🔴 تنظیم نشده"}`, [
     [btn("🖥 سرورها", "srv"), btn("🩺 وضعیت ربات", "srv:health")],
-    [btn("⛔️ بن‌شده‌ها", "a:banned")],
+    [btn("⛔️ بن‌شده‌ها", "a:banned"), btn("👮 مدیرها", "mgr")],
+    [btn("👑 کد ۱۵ رقمی ادمین", "vip")],
     [btn("🎁 هدیه اشتراک", "adm:gift")],
     [btn("🗑 حذف تبلیغ برنامه", "adm:delad"), btn("🗑 حذف تبلیغ ربات", "adm:delbotad")],
     [btn("🔒 عضویت اجباری", "adm:channel")],
@@ -812,6 +868,8 @@ async function callback(env, q) {
     await setMeta(env.DB, "admins", [...admins(env)].join(","));
     return issueCode(env, uid);
   }
+  if (/^mgr(:|$)/.test(data) && admins(env).has(String(uid))) return adminList(env, ctx, data);
+  if (/^vip(:|$)/.test(data) && admins(env).has(String(uid))) return adminCodes(env, ctx, data);
   if (/^srv(:|$)/.test(data) && admins(env).has(String(uid))) return data === "srv:health" ? health(env, ctx) : serverMenu(env, ctx, data);
   if (data.startsWith("adm") && admins(env).has(String(uid))) return adminMenu(env, ctx, data);
   if (data === "support") return supportMenu(env, ctx);
@@ -833,6 +891,7 @@ export default {
     }
 
     // Is the Telegram account of this app device still in the channel?
+    if (request.method === "GET" && new URL(request.url).pathname === "/app/member") { await ensureSchema(env.DB); await loadAdmins(env); }
     if (request.method === "GET" && new URL(request.url).pathname === "/app/member") {
       try {
         await ensureSchema(env.DB);
@@ -840,7 +899,7 @@ export default {
         const link = await env.DB.prepare("SELECT telegram_id FROM bot_app_links WHERE token_hash=?").bind(await sha(token)).first();
         const ch = (await meta(env.DB, "channel")) || "@NEXORAConnect1";
         if (link && (await isBanned(env, link.telegram_id))) return json({ member: false });
-        if (!link || ch === "off" || admins(env).has(String(link.telegram_id))) return json({ member: true });
+        if (!link || Number(link.telegram_id) < 0 || ch === "off" || admins(env).has(String(link.telegram_id))) return json({ member: true });
         const m = await tgRaw(env, "getChatMember", { chat_id: ch, user_id: Number(link.telegram_id) });
         const status = (m?.result || m)?.status;
         const ok = status !== "left" && status !== "kicked";
@@ -894,6 +953,7 @@ export default {
         await ensureSchema(env.DB);
         await saveBotName(env);
         await watchChannel(env);
+        await loadAdmins(env);
         if (upd.chat_member) return memberChanged(env, upd.chat_member);
 
         if (
